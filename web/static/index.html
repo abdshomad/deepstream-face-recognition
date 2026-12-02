@@ -1,0 +1,1044 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepStream Face Recognition</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: #131a2a;
+      --surface-2: #1b253b;
+      --border: #26334d;
+      --text: #e6edf7;
+      --muted: #8ea0bd;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.01em; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.warn { background: var(--amber); }
+    .dot.err { background: var(--red); }
+    .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    main { max-width: 1240px; margin: 24px auto; padding: 0 20px 60px; }
+
+    .status-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px; margin-bottom: 24px;
+    }
+    .stat-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px 16px;
+    }
+    .stat-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-size: 1.15rem; font-weight: 700; margin-top: 4px; }
+
+    .tabs { display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
+    .tab-btn {
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+      padding: 9px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.9rem;
+      transition: all 0.15s;
+    }
+    .tab-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .tab-btn:hover:not(.active) { border-color: var(--accent); color: var(--text); }
+
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px; margin-bottom: 20px;
+    }
+    .card h2 { font-size: 1.05rem; margin-bottom: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 20px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; margin-top: 10px; }
+    input[type="text"], input[type="number"], input[type="file"], select, textarea {
+      width: 100%; padding: 10px 12px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      font-size: 0.9rem; font-family: inherit;
+    }
+    textarea { resize: vertical; min-height: 70px; }
+    button.btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 16px; border-radius: 8px; border: none; cursor: pointer;
+      font-weight: 600; font-size: 0.88rem; transition: background 0.15s;
+      background: var(--accent); color: #fff;
+    }
+    button.btn:hover { background: var(--accent-hover); }
+    button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.btn-sm { padding: 6px 11px; font-size: 0.8rem; }
+    button.btn-secondary { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+    button.btn-secondary:hover { border-color: var(--accent); }
+    button.btn-danger { background: rgba(239, 68, 68, 0.15); border: 1px solid var(--red); color: #fca5a5; }
+    button.btn-danger:hover { background: var(--red); color: #fff; }
+
+    .row-actions { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+    .preview-box {
+      background: var(--bg); border: 1px dashed var(--border); border-radius: 10px;
+      min-height: 240px; display: flex; align-items: center; justify-content: center;
+      overflow: hidden; padding: 8px;
+    }
+    .preview-box img, .preview-box video { max-width: 100%; max-height: 420px; border-radius: 6px; }
+    .muted { color: var(--muted); font-size: 0.88rem; }
+
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+
+    /* Enrolled People Grid */
+    .people-toolbar {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 12px; margin-bottom: 16px;
+    }
+    .people-search { max-width: 320px; }
+    .people-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 16px;
+    }
+    .person-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: border-color 0.15s;
+    }
+    .person-card:hover { border-color: var(--accent); }
+    .person-header {
+      display: flex;
+      gap: 14px;
+      padding: 14px;
+      align-items: center;
+      border-bottom: 1px solid var(--border);
+    }
+    .person-avatar {
+      width: 72px; height: 72px; border-radius: 10px;
+      object-fit: cover; background: var(--surface-2);
+      border: 1px solid var(--border); flex-shrink: 0;
+      cursor: pointer;
+    }
+    .person-avatar-placeholder {
+      width: 72px; height: 72px; border-radius: 10px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 1.5rem; font-weight: 700; color: var(--muted); flex-shrink: 0;
+    }
+    .person-title { min-width: 0; flex: 1; }
+    .person-name { font-size: 1.05rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .person-sub { font-size: 0.82rem; color: var(--muted); margin-top: 2px; }
+    .person-body { padding: 12px 14px; flex: 1; font-size: 0.85rem; }
+    .detail-row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid rgba(38,51,77,0.45); }
+    .detail-row:last-child { border-bottom: none; }
+    .detail-key { color: var(--muted); flex-shrink: 0; }
+    .detail-val { color: var(--text); text-align: right; word-break: break-word; }
+    .person-notes {
+      margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+      background: var(--surface); border: 1px solid var(--border);
+      font-size: 0.82rem; color: #cbd5e1;
+    }
+    .thumb-strip { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+    .thumb-mini {
+      width: 38px; height: 38px; border-radius: 6px; object-fit: cover;
+      border: 1px solid var(--border); cursor: pointer;
+    }
+    .person-footer {
+      padding: 10px 14px; border-top: 1px solid var(--border);
+      display: flex; justify-content: flex-end; gap: 8px; background: rgba(19,26,42,0.6);
+    }
+
+    pre.log {
+      background: #060910; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; font-size: 0.78rem; color: #93c5fd; overflow-x: auto;
+      max-height: 220px; white-space: pre-wrap; margin-top: 10px;
+    }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: var(--surface-2);
+      border: 1px solid var(--border); padding: 12px 18px; border-radius: 10px;
+      font-size: 0.9rem; box-shadow: 0 10px 30px rgba(0,0,0,0.45); display: none; z-index: 100;
+    }
+    .overlay, .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(6,9,16,0.85);
+      display: none; align-items: center; justify-content: center; z-index: 200;
+      flex-direction: column; gap: 12px; padding: 20px;
+    }
+    .overlay.show, .modal-backdrop.show { display: flex; }
+    .modal-box {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px; width: 100%; max-width: 460px;
+    }
+    .modal-box h3 { margin-bottom: 12px; font-size: 1.05rem; }
+
+    /* Live Stream & Recognition */
+    .stream-layout { display: grid; grid-template-columns: 1.45fr 1fr; gap: 20px; align-items: start; }
+    @media (max-width: 900px) { .stream-layout { grid-template-columns: 1fr; } }
+    .stream-stage {
+      position: relative; background: #05080f; border: 1px solid var(--border);
+      border-radius: 10px; min-height: 360px; display: flex; align-items: center;
+      justify-content: center; overflow: hidden;
+    }
+    .stream-stage img { width: 100%; height: auto; display: block; max-height: 520px; object-fit: contain; }
+    .stream-hud {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+    }
+    .live-face-item {
+      display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+      border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+      margin-bottom: 8px;
+    }
+    .live-face-item.matched { border-color: rgba(34, 197, 94, 0.55); }
+    .live-face-item.unknown { border-color: rgba(239, 68, 68, 0.45); }
+    .live-face-thumb {
+      width: 44px; height: 44px; border-radius: 8px; object-fit: cover;
+      background: var(--surface-2); border: 1px solid var(--border); flex-shrink: 0;
+      display: flex; align-items: center; justify-content: center; font-weight: 700; color: var(--muted);
+    }
+    .event-feed { max-height: 280px; overflow-y: auto; }
+    .event-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 0; border-bottom: 1px solid rgba(38,51,77,0.55); font-size: 0.83rem;
+    }
+    .event-row:last-child { border-bottom: none; }
+    .pill-ok { background: rgba(34,197,94,0.16); color: #86efac; border-color: rgba(34,197,94,0.4); }
+    .pill-unk { background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.4); }
+    .pill-track { background: rgba(245,158,11,0.16); color: #fcd34d; border-color: rgba(245,158,11,0.45); }
+    .pill-tid { background: rgba(59,130,246,0.16); color: #93c5fd; border-color: rgba(59,130,246,0.45); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>DeepStream Face Recognition</h1>
+      <span class="badge"><span id="statusDot" class="dot"></span><span id="statusText">Checking...</span></span>
+      <span class="badge" id="portBadge">Port —</span>
+    </div>
+    <div class="header-actions">
+      <button class="btn btn-secondary" onclick="refreshAll()">Refresh</button>
+      <button class="btn btn-danger" id="restartBtn" onclick="restartService()">Restart Service</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="status-grid">
+      <div class="stat-card">
+        <div class="stat-label">DeepStream Worker</div>
+        <div class="stat-val" id="statContainer">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Inference Engine</div>
+        <div class="stat-val" id="statEngines">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Enrolled People</div>
+        <div class="stat-val" id="statPeople">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Face Vectors</div>
+        <div class="stat-val" id="statVectors">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Service PID / Uptime</div>
+        <div class="stat-val" id="statPid">—</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('database', this)">Enrolled People</button>
+      <button class="tab-btn" onclick="switchTab('recognize', this)">Recognize Image / Camera</button>
+      <button class="tab-btn" onclick="switchTab('enroll', this)">Enroll Faces</button>
+      <button class="tab-btn" onclick="switchTab('pipeline', this)">Video / RTSP Pipeline</button>
+    </div>
+
+    <!-- ENROLLED PEOPLE TAB -->
+    <section id="tab-database" class="panel active">
+      <div class="card">
+        <div class="people-toolbar">
+          <h2>Enrolled People Directory</h2>
+          <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; flex:1; justify-content:flex-end;">
+            <input type="text" id="peopleSearch" class="people-search" placeholder="Search name, ID, department, notes..." oninput="renderPeople()" />
+            <button class="btn btn-danger btn-sm" onclick="clearDatabase()">Clear All</button>
+          </div>
+        </div>
+        <div id="dbGridWrap" class="muted">Loading...</div>
+      </div>
+    </section>
+
+    <!-- RECOGNIZE TAB -->
+    <section id="tab-recognize" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Input Image or Webcam</h2>
+          <label>Upload Image</label>
+          <input type="file" id="recFile" accept="image/*" />
+          <label>Similarity Threshold (0.0 – 1.0)</label>
+          <input type="number" id="recThreshold" value="0.40" min="0" max="1" step="0.05" />
+          <div class="row-actions">
+            <button class="btn" id="recBtn" onclick="runRecognize()">Recognize Image</button>
+            <button class="btn btn-secondary" onclick="toggleWebcam('rec')">Toggle Webcam</button>
+            <button class="btn btn-secondary" id="recSnapBtn" style="display:none" onclick="captureAndRecognize()">Capture & Recognize</button>
+          </div>
+          <div id="recCamWrap" style="display:none; margin-top:12px;">
+            <video id="recVideo" autoplay playsinline style="width:100%; border-radius:8px;"></video>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Recognition Result</h2>
+          <div class="preview-box" id="recPreview">
+            <span class="muted">Annotated output will appear here</span>
+          </div>
+          <div id="recTableWrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ENROLL TAB -->
+    <section id="tab-enroll" class="panel">
+      <div class="card">
+        <h2>Enroll New Person</h2>
+        <div class="form-grid">
+          <div>
+            <label>Full Name *</label>
+            <input type="text" id="enrollName" placeholder="e.g., Alice Johnson" />
+          </div>
+          <div>
+            <label>ID / Badge Number</label>
+            <input type="text" id="enrollId" placeholder="e.g., EMP-1042" />
+          </div>
+          <div>
+            <label>Department / Role</label>
+            <input type="text" id="enrollDept" placeholder="e.g., Engineering" />
+          </div>
+        </div>
+        <label>Details / Notes</label>
+        <textarea id="enrollNotes" placeholder="Optional details, access level, remarks..."></textarea>
+        <label>Face Photo(s) *</label>
+        <input type="file" id="enrollFiles" accept="image/*" multiple />
+        <div class="row-actions">
+          <button class="btn" id="enrollBtn" onclick="runEnroll()">Enroll Face(s)</button>
+          <button class="btn btn-secondary" onclick="toggleWebcam('enroll')">Toggle Webcam</button>
+          <button class="btn btn-secondary" id="enrollSnapBtn" style="display:none" onclick="captureAndEnroll()">Capture & Enroll</button>
+        </div>
+        <div id="enrollCamWrap" style="display:none; margin-top:12px; max-width:480px;">
+          <video id="enrollVideo" autoplay playsinline style="width:100%; border-radius:8px;"></video>
+        </div>
+        <pre id="enrollLog" class="log" style="display:none"></pre>
+      </div>
+    </section>
+
+    <!-- PIPELINE TAB -->
+    <section id="tab-pipeline" class="panel">
+      <div class="card">
+        <h2>Video / RTSP Source</h2>
+        <div class="form-grid">
+          <div>
+            <label>Sample Video</label>
+            <select id="sampleVideoSelect"></select>
+          </div>
+          <div>
+            <label>Or Upload Video (.mp4 / .mkv)</label>
+            <input type="file" id="pipelineFile" accept="video/*" />
+          </div>
+          <div>
+            <label>Or RTSP Stream URL</label>
+            <input type="text" id="rtspUrl" placeholder="rtsp://user:pass@host:554/stream" />
+          </div>
+          <div>
+            <label>Face Tracker (Ultralytics)</label>
+            <select id="streamTracker" onchange="updateStreamConfig()">
+              <option value="bytetrack" selected>ByteTrack (Ultralytics)</option>
+              <option value="botsort">BoT-SORT (Ultralytics)</option>
+              <option value="none">Off (No Tracking)</option>
+            </select>
+          </div>
+          <div>
+            <label style="display:flex; justify-content:space-between; align-items:center;">
+              <span>Recognition Threshold</span>
+              <strong id="streamThresholdVal" style="color:var(--text);">0.40 (40%)</strong>
+            </label>
+            <input type="range" id="streamThreshold" value="0.40" min="0.10" max="0.95" step="0.01"
+              style="width:100%; accent-color:var(--accent); cursor:pointer; margin-top:6px;"
+              oninput="onStreamThresholdInput(this.value)" />
+            <div style="display:flex; justify-content:space-between; font-size:0.72rem; color:var(--muted); margin-top:2px;">
+              <span>0.10 (Lenient)</span><span>0.40</span><span>0.95 (Strict)</span>
+            </div>
+          </div>
+        </div>
+        <div class="row-actions" style="align-items:center;">
+          <button class="btn" id="startStreamBtn" onclick="startLiveStream()">Start Live Stream</button>
+          <button class="btn btn-danger" id="stopStreamBtn" onclick="stopLiveStream()" disabled>Stop Stream</button>
+          <button class="btn btn-secondary" id="pipelineBtn" onclick="runPipeline()">Export MP4 Job</button>
+          <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;">
+            <input type="checkbox" id="streamLoop" checked onchange="updateStreamConfig()" /> Loop Video
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:6px; margin:0; cursor:pointer;" title="If the same track ID briefly returns Unknown, keep the already recognized person's name">
+            <input type="checkbox" id="streamSticky" checked onchange="updateStreamConfig()" /> Keep Name on Same Track ID
+          </label>
+        </div>
+      </div>
+
+      <div class="stream-layout">
+        <div class="card">
+          <div class="stream-hud">
+            <h2 style="margin:0;">Live Annotated Stream</h2>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <span class="badge"><span id="streamDot" class="dot"></span><span id="streamStatusText">Idle</span></span>
+              <span class="badge" id="streamFpsBadge">0 FPS</span>
+              <span class="badge" id="streamFramesBadge">0 frames</span>
+            </div>
+          </div>
+          <div class="stream-stage" id="streamStage">
+            <img id="liveStreamImg" style="display:none;" alt="Live Stream" />
+            <span id="streamPlaceholder" class="muted">Select a video or RTSP URL and click "Start Live Stream"</span>
+          </div>
+          <div id="streamError" class="muted" style="color:#fca5a5; margin-top:8px; display:none;"></div>
+        </div>
+
+        <div class="card">
+          <h2>Live Recognition Results</h2>
+          <div style="margin-bottom:14px;">
+            <div class="stat-label" style="margin-bottom:8px;">Detected In Current Frame</div>
+            <div id="liveCurrentFaces" class="muted">No active stream.</div>
+          </div>
+          <div>
+            <div class="stat-label" style="margin-bottom:8px;">Recent Recognition Log</div>
+            <div id="liveEventFeed" class="event-feed muted">No recognitions yet.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Processed Videos (Exported MP4)</h2>
+          <div id="outputVideosList" class="muted">Loading...</div>
+        </div>
+        <div class="card">
+          <h2>Export Jobs</h2>
+          <div id="jobsList" class="muted">No jobs yet.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- EDIT DETAILS MODAL -->
+  <div id="editModal" class="modal-backdrop">
+    <div class="modal-box">
+      <h3 id="editModalTitle">Edit Person Details</h3>
+      <input type="hidden" id="editOrigName" />
+      <label>ID / Badge Number</label>
+      <input type="text" id="editId" placeholder="e.g., EMP-1042" />
+      <label>Department / Role</label>
+      <input type="text" id="editDept" placeholder="e.g., Engineering" />
+      <label>Details / Notes</label>
+      <textarea id="editNotes" placeholder="Notes or description..."></textarea>
+      <div class="row-actions" style="justify-content:flex-end;">
+        <button class="btn btn-secondary" onclick="closeEditModal()">Cancel</button>
+        <button class="btn" onclick="savePersonDetails()">Save Changes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PHOTO LIGHTBOX MODAL -->
+  <div id="photoModal" class="modal-backdrop" onclick="closePhotoModal()">
+    <img id="photoModalImg" src="" alt="Full photo" style="max-width:90vw; max-height:85vh; border-radius:10px; border:1px solid var(--border);" />
+    <p class="muted" id="photoModalCaption"></p>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <div id="restartOverlay" class="overlay">
+    <h2>Restarting PM2 Service...</h2>
+    <p class="muted" id="restartMsg">Waiting for service to come back online on port 4060...</p>
+  </div>
+
+  <script>
+    let currentPid = null;
+    let activeStreams = {};
+    let allPeople = [];
+
+    function esc(str) {
+      return String(str || "").replace(/[&<>"']/g, s => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[s]));
+    }
+
+    function formatDate(iso) {
+      if (!iso) return "—";
+      try { return new Date(iso).toLocaleString(); } catch { return iso; }
+    }
+
+    function showToast(msg) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.style.display = "block";
+      setTimeout(() => { t.style.display = "none"; }, 3500);
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + id).classList.add("active");
+      btn.classList.add("active");
+      if (id === "pipeline") { loadVideos(); loadJobs(); }
+      if (id === "database") { loadFaces(); }
+    }
+
+    async function loadHealth() {
+      try {
+        const res = await fetch("/api/health");
+        const d = await res.json();
+        currentPid = d.pid;
+        document.getElementById("portBadge").textContent = "Port " + d.port;
+        document.getElementById("statContainer").textContent = d.container_running ? "Running" : "Stopped";
+        const engOk = d.engines.primary_engine && d.engines.secondary_engine && d.engines.deepstream_binary;
+        document.getElementById("statEngines").textContent = engOk ? (d.inference_backend || "Ready") : "Building / Missing";
+        document.getElementById("statPeople").textContent = d.enrolled_people;
+        document.getElementById("statVectors").textContent = d.enrolled_vectors;
+        document.getElementById("statPid").textContent = `${d.pid} / ${d.uptime_sec}s`;
+
+        const dot = document.getElementById("statusDot");
+        const txt = document.getElementById("statusText");
+        dot.className = "dot " + (d.ready ? "ok" : "warn");
+        txt.textContent = d.ready ? "Ready" : "Initializing";
+      } catch (e) {
+        document.getElementById("statusDot").className = "dot err";
+        document.getElementById("statusText").textContent = "Offline";
+      }
+    }
+
+    async function loadFaces() {
+      const res = await fetch("/api/faces");
+      const d = await res.json();
+      allPeople = d.people || [];
+      renderPeople();
+    }
+
+    function renderPeople() {
+      const q = (document.getElementById("peopleSearch").value || "").trim().toLowerCase();
+      const wrap = document.getElementById("dbGridWrap");
+      const filtered = allPeople.filter(p => {
+        if (!q) return true;
+        return [p.name, p.id_number, p.department, p.notes]
+          .some(v => (v || "").toLowerCase().includes(q));
+      });
+
+      if (!filtered.length) {
+        wrap.innerHTML = `<p class="muted">${allPeople.length ? "No enrolled person matches your search." : "No faces enrolled yet. Use the Enroll Faces tab to add people."}</p>`;
+        return;
+      }
+
+      wrap.innerHTML = `<div class="people-grid">` + filtered.map(p => {
+        const avatar = p.thumb_url
+          ? `<img class="person-avatar" src="${esc(p.thumb_url)}" alt="${esc(p.name)}" onclick="openPhotoModal('${esc(p.photo_url || p.thumb_url)}', '${esc(p.name)}')" />`
+          : `<div class="person-avatar-placeholder">${esc(p.name.charAt(0).toUpperCase())}</div>`;
+
+        const thumbs = (p.photos || []).length > 1
+          ? `<div class="thumb-strip">` + p.photos.map(ph =>
+              `<img class="thumb-mini" src="${esc(ph.thumb_url)}" onclick="openPhotoModal('${esc(ph.photo_url)}', '${esc(p.name)}')" title="View full photo" />`
+            ).join("") + `</div>`
+          : "";
+
+        return `
+          <div class="person-card">
+            <div class="person-header">
+              ${avatar}
+              <div class="person-title">
+                <div class="person-name">${esc(p.name)}</div>
+                <div class="person-sub">${esc(p.department || "No department")}</div>
+                <div class="person-sub" style="margin-top:4px;"><span class="badge">${p.samples} sample${p.samples === 1 ? "" : "s"}</span></div>
+              </div>
+            </div>
+            <div class="person-body">
+              <div class="detail-row"><span class="detail-key">ID / Badge</span><span class="detail-val">${esc(p.id_number || "—")}</span></div>
+              <div class="detail-row"><span class="detail-key">Department</span><span class="detail-val">${esc(p.department || "—")}</span></div>
+              <div class="detail-row"><span class="detail-key">Enrolled</span><span class="detail-val">${esc(formatDate(p.enrolled_at))}</span></div>
+              ${p.notes ? `<div class="person-notes">${esc(p.notes)}</div>` : ""}
+              ${thumbs}
+            </div>
+            <div class="person-footer">
+              <button class="btn btn-secondary btn-sm" onclick='openEditModal(${JSON.stringify(p.name)})'>Edit Details</button>
+              <button class="btn btn-danger btn-sm" onclick='deletePerson(${JSON.stringify(p.name)})'>Delete</button>
+            </div>
+          </div>`;
+      }).join("") + `</div>`;
+    }
+
+    function openPhotoModal(url, caption) {
+      document.getElementById("photoModalImg").src = url;
+      document.getElementById("photoModalCaption").textContent = caption;
+      document.getElementById("photoModal").classList.add("show");
+    }
+    function closePhotoModal() {
+      document.getElementById("photoModal").classList.remove("show");
+    }
+
+    function openEditModal(name) {
+      const person = allPeople.find(p => p.name === name);
+      if (!person) return;
+      document.getElementById("editModalTitle").textContent = "Edit Details — " + name;
+      document.getElementById("editOrigName").value = name;
+      document.getElementById("editId").value = person.id_number || "";
+      document.getElementById("editDept").value = person.department || "";
+      document.getElementById("editNotes").value = person.notes || "";
+      document.getElementById("editModal").classList.add("show");
+    }
+    function closeEditModal() {
+      document.getElementById("editModal").classList.remove("show");
+    }
+
+    async function savePersonDetails() {
+      const name = document.getElementById("editOrigName").value;
+      const fd = new FormData();
+      fd.append("id_number", document.getElementById("editId").value);
+      fd.append("department", document.getElementById("editDept").value);
+      fd.append("notes", document.getElementById("editNotes").value);
+      const res = await fetch(`/api/faces/${encodeURIComponent(name)}`, { method: "PUT", body: fd });
+      if (res.ok) {
+        closeEditModal();
+        showToast(`Updated details for ${name}`);
+        loadFaces();
+      } else {
+        const d = await res.json();
+        showToast("Error: " + (d.detail || "Update failed"));
+      }
+    }
+
+    async function deletePerson(name) {
+      if (!confirm(`Delete "${name}" and all of their face vectors?`)) return;
+      const res = await fetch(`/api/faces/${encodeURIComponent(name)}`, { method: "DELETE" });
+      if (res.ok) {
+        showToast(`Deleted ${name}`);
+        refreshAll();
+      } else {
+        const d = await res.json();
+        showToast("Error: " + (d.detail || "Delete failed"));
+      }
+    }
+
+    async function loadVideos() {
+      const res = await fetch("/api/videos");
+      const d = await res.json();
+      const sel = document.getElementById("sampleVideoSelect");
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">-- Choose sample video --</option>' +
+        d.inputs.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+      if (prev && d.inputs.includes(prev)) {
+        sel.value = prev;
+      } else if (!prev && d.inputs.includes("Friends.mp4")) {
+        sel.value = "Friends.mp4";
+      }
+
+      const outWrap = document.getElementById("outputVideosList");
+      if (!d.outputs.length) {
+        outWrap.innerHTML = '<p class="muted">No processed videos yet.</p>';
+      } else {
+        outWrap.innerHTML = d.outputs.map(v => `
+          <div style="margin-bottom:14px;">
+            <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+              <strong>${esc(v.name)}</strong>
+              <a href="${esc(v.url)}" target="_blank" style="color:#60a5fa; font-size:0.85rem;">Download (${v.size_mb} MB)</a>
+            </div>
+            <video controls src="${esc(v.url)}" style="width:100%; border-radius:8px; max-height:260px;"></video>
+          </div>`).join("");
+      }
+    }
+
+    async function loadJobs() {
+      const res = await fetch("/api/pipeline/jobs");
+      const d = await res.json();
+      const wrap = document.getElementById("jobsList");
+      if (!d.jobs.length) {
+        wrap.innerHTML = '<p class="muted">No jobs run in this session.</p>';
+        return;
+      }
+      wrap.innerHTML = d.jobs.map(j => `
+        <div style="border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+            <strong>Job ${esc(j.job_id)}</strong>
+            <span class="badge">${esc(j.status)}</span>
+          </div>
+          <div class="muted" style="margin-top:4px;">Source: ${esc(j.source)}</div>
+          ${j.output_url ? `<div style="margin-top:6px;"><a href="${esc(j.output_url)}" target="_blank" style="color:#60a5fa;">Open Output Video</a></div>` : ""}
+          ${j.log ? `<pre class="log">${esc(j.log)}</pre>` : ""}
+        </div>`).join("");
+    }
+
+    async function runRecognize(blobFile = null) {
+      const file = blobFile || document.getElementById("recFile").files[0];
+      if (!file) { showToast("Select an image or capture from webcam first."); return; }
+      const btn = document.getElementById("recBtn");
+      btn.disabled = true;
+      btn.textContent = "Recognizing...";
+      try {
+        const fd = new FormData();
+        fd.append("file", file, file.name || "capture.jpg");
+        fd.append("threshold", document.getElementById("recThreshold").value);
+        const res = await fetch("/api/recognize/image", { method: "POST", body: fd });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || "Recognition failed");
+        document.getElementById("recPreview").innerHTML = `<img src="${d.annotated_url}?t=${Date.now()}" alt="Annotated" />`;
+        if (!d.faces.length) {
+          document.getElementById("recTableWrap").innerHTML = '<p class="muted" style="margin-top:10px;">No faces detected.</p>';
+        } else {
+          document.getElementById("recTableWrap").innerHTML =
+            `<table><thead><tr><th>Name</th><th>Details</th><th>Similarity</th><th>BBox</th></tr></thead><tbody>` +
+            d.faces.map(f => {
+              const info = [f.id_number, f.department, f.notes].filter(Boolean).join(" · ") || "—";
+              return `<tr><td><strong>${esc(f.name)}</strong></td><td>${esc(info)}</td><td>${f.similarity}</td><td>[${f.bbox.join(", ")}]</td></tr>`;
+            }).join("") +
+            `</tbody></table>`;
+        }
+        showToast(`Detected ${d.count} face(s)`);
+      } catch (e) {
+        showToast("Error: " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Recognize Image";
+      }
+    }
+
+    async function runEnroll(blobFile = null) {
+      const name = document.getElementById("enrollName").value.trim();
+      const files = blobFile ? [blobFile] : Array.from(document.getElementById("enrollFiles").files);
+      if (!name) { showToast("Enter a person name."); return; }
+      if (!files.length) { showToast("Select at least one image."); return; }
+      const btn = document.getElementById("enrollBtn");
+      btn.disabled = true;
+      btn.textContent = "Enrolling...";
+      try {
+        const fd = new FormData();
+        fd.append("name", name);
+        fd.append("id_number", document.getElementById("enrollId").value.trim());
+        fd.append("department", document.getElementById("enrollDept").value.trim());
+        fd.append("notes", document.getElementById("enrollNotes").value.trim());
+        files.forEach((f, i) => fd.append("files", f, f.name || `cam_${i}.jpg`));
+        const res = await fetch("/api/faces/enroll", { method: "POST", body: fd });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || "Enrollment failed");
+        const logEl = document.getElementById("enrollLog");
+        logEl.style.display = "block";
+        logEl.textContent = d.log || "Enrolled successfully.";
+        showToast(`Enrolled ${d.name} (${d.files_added} image(s))`);
+        document.getElementById("enrollName").value = "";
+        document.getElementById("enrollId").value = "";
+        document.getElementById("enrollDept").value = "";
+        document.getElementById("enrollNotes").value = "";
+        document.getElementById("enrollFiles").value = "";
+        refreshAll();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Enroll Face(s)";
+      }
+    }
+
+    async function clearDatabase() {
+      if (!confirm("Clear all enrolled faces from the database?")) return;
+      const res = await fetch("/api/faces", { method: "DELETE" });
+      if (res.ok) {
+        showToast("Face database cleared.");
+        refreshAll();
+      }
+    }
+
+    async function runPipeline() {
+      const fd = new FormData();
+      const file = document.getElementById("pipelineFile").files[0];
+      const sample = document.getElementById("sampleVideoSelect").value;
+      const rtsp = document.getElementById("rtspUrl").value.trim();
+      if (file) fd.append("file", file);
+      else if (sample) fd.append("video_name", sample);
+      else if (rtsp) fd.append("rtsp_url", rtsp);
+      else { showToast("Choose a sample video, upload a video, or enter an RTSP URL."); return; }
+
+      const res = await fetch("/api/pipeline/run", { method: "POST", body: fd });
+      const d = await res.json();
+      if (!res.ok) { showToast("Error: " + (d.detail || "Failed")); return; }
+      showToast(`Started video job ${d.job_id}`);
+      loadJobs();
+    }
+
+    async function toggleWebcam(mode) {
+      const wrap = document.getElementById(mode + "CamWrap");
+      const video = document.getElementById(mode + "Video");
+      const snapBtn = document.getElementById(mode + "SnapBtn");
+      if (activeStreams[mode]) {
+        activeStreams[mode].getTracks().forEach(t => t.stop());
+        delete activeStreams[mode];
+        wrap.style.display = "none";
+        snapBtn.style.display = "none";
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        activeStreams[mode] = stream;
+        video.srcObject = stream;
+        wrap.style.display = "block";
+        snapBtn.style.display = "inline-flex";
+      } catch (e) {
+        showToast("Webcam error: " + e.message);
+      }
+    }
+
+    function captureFrame(mode) {
+      const video = document.getElementById(mode + "Video");
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+      canvas.getContext("2d").drawImage(video, 0, 0);
+      return new Promise(resolve => canvas.toBlob(b => resolve(b), "image/jpeg", 0.92));
+    }
+
+    async function captureAndRecognize() {
+      const blob = await captureFrame("rec");
+      await runRecognize(blob);
+    }
+
+    async function captureAndEnroll() {
+      const blob = await captureFrame("enroll");
+      await runEnroll(blob);
+    }
+
+    async function restartService() {
+      if (!confirm("Restart the PM2 service and reload the browser?")) return;
+      const prevPid = currentPid;
+      document.getElementById("restartOverlay").classList.add("show");
+      try {
+        await fetch("/api/service/restart", { method: "POST" });
+      } catch (_) {}
+
+      const start = Date.now();
+      const poll = setInterval(async () => {
+        try {
+          const res = await fetch("/api/health", { cache: "no-store" });
+          if (res.ok) {
+            const d = await res.json();
+            if (d.pid && (d.pid !== prevPid || Date.now() - start > 3000)) {
+              clearInterval(poll);
+              window.location.reload();
+            }
+          }
+        } catch (_) {}
+        if (Date.now() - start > 30000) {
+          clearInterval(poll);
+          document.getElementById("restartMsg").textContent = "Service took longer than expected. Reload manually.";
+        }
+      }, 1000);
+    }
+
+    let streamConnected = false;
+    let streamConfigTimer = null;
+
+    function onStreamThresholdInput(val) {
+      const num = parseFloat(val);
+      document.getElementById("streamThresholdVal").textContent =
+        `${num.toFixed(2)} (${Math.round(num * 100)}%)`;
+      clearTimeout(streamConfigTimer);
+      streamConfigTimer = setTimeout(updateStreamConfig, 120);
+    }
+
+    async function updateStreamConfig() {
+      const fd = new FormData();
+      fd.append("threshold", document.getElementById("streamThreshold").value);
+      fd.append("loop", document.getElementById("streamLoop").checked ? "true" : "false");
+      fd.append("tracker_type", document.getElementById("streamTracker").value);
+      fd.append("sticky_identity", document.getElementById("streamSticky").checked ? "true" : "false");
+      try {
+        await fetch("/api/stream/config", { method: "PATCH", body: fd });
+      } catch (_) {}
+    }
+
+    async function startLiveStream() {
+      const fd = new FormData();
+      const file = document.getElementById("pipelineFile").files[0];
+      const sample = document.getElementById("sampleVideoSelect").value;
+      const rtsp = document.getElementById("rtspUrl").value.trim();
+      if (file) fd.append("file", file);
+      else if (rtsp) fd.append("rtsp_url", rtsp);
+      else if (sample) fd.append("video_name", sample);
+      else { showToast("Choose a sample video, upload a video, or enter an RTSP URL."); return; }
+
+      fd.append("threshold", document.getElementById("streamThreshold").value);
+      fd.append("loop", document.getElementById("streamLoop").checked ? "true" : "false");
+      fd.append("tracker_type", document.getElementById("streamTracker").value);
+      fd.append("sticky_identity", document.getElementById("streamSticky").checked ? "true" : "false");
+
+      const btn = document.getElementById("startStreamBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/stream/start", { method: "POST", body: fd });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || "Failed to start stream");
+        const img = document.getElementById("liveStreamImg");
+        img.src = "/api/stream/mjpeg?t=" + Date.now();
+        img.style.display = "block";
+        document.getElementById("streamPlaceholder").style.display = "none";
+        streamConnected = true;
+        showToast("Live stream started: " + d.source);
+        pollStreamStatus();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function stopLiveStream() {
+      await fetch("/api/stream/stop", { method: "POST" });
+      const img = document.getElementById("liveStreamImg");
+      img.src = "";
+      img.style.display = "none";
+      document.getElementById("streamPlaceholder").style.display = "block";
+      streamConnected = false;
+      showToast("Live stream stopped.");
+      pollStreamStatus();
+    }
+
+    async function pollStreamStatus() {
+      try {
+        const res = await fetch("/api/stream/status");
+        const d = await res.json();
+
+        const dot = document.getElementById("streamDot");
+        const txt = document.getElementById("streamStatusText");
+        dot.className = "dot " + (d.running ? "ok" : (d.error ? "err" : ""));
+        txt.textContent = d.running ? `Live (${d.source})` : (d.error ? "Error" : "Idle");
+        document.getElementById("streamFpsBadge").textContent = `${d.fps || 0} FPS`;
+        document.getElementById("streamFramesBadge").textContent = `${d.frames_processed || 0} frames`;
+        document.getElementById("stopStreamBtn").disabled = !d.running;
+
+        const errEl = document.getElementById("streamError");
+        if (d.error) {
+          errEl.style.display = "block";
+          errEl.textContent = d.error;
+        } else {
+          errEl.style.display = "none";
+        }
+
+        // Auto-attach MJPEG image if stream is already running on page load
+        const img = document.getElementById("liveStreamImg");
+        if (d.running && !streamConnected) {
+          img.src = "/api/stream/mjpeg?t=" + Date.now();
+          img.style.display = "block";
+          document.getElementById("streamPlaceholder").style.display = "none";
+          streamConnected = true;
+        } else if (!d.running && streamConnected) {
+          img.src = "";
+          img.style.display = "none";
+          document.getElementById("streamPlaceholder").style.display = "block";
+          streamConnected = false;
+        }
+
+        // Render currently detected faces
+        const curWrap = document.getElementById("liveCurrentFaces");
+        if (!d.running) {
+          curWrap.innerHTML = '<span class="muted">No active stream.</span>';
+        } else if (!d.current_faces || !d.current_faces.length) {
+          curWrap.innerHTML = '<span class="muted">Scanning frame — no faces detected.</span>';
+        } else {
+          curWrap.innerHTML = d.current_faces.map(f => {
+            const isMatch = f.name !== "Unknown";
+            const thumb = f.thumb_url
+              ? `<img class="live-face-thumb" src="${esc(f.thumb_url)}" alt="${esc(f.name)}" />`
+              : `<div class="live-face-thumb">${esc(f.name.charAt(0).toUpperCase())}</div>`;
+            const details = [f.id_number, f.department].filter(Boolean).join(" · ") || (isMatch ? "Enrolled" : "Not in database");
+            const tidBadge = f.track_id !== null && f.track_id !== undefined
+              ? `<span class="badge pill-tid">#${f.track_id}</span>` : "";
+            const heldBadge = f.sticky_held
+              ? `<span class="badge pill-track" title="Identity kept from track ID">Track Held</span>` : "";
+            return `
+              <div class="live-face-item ${isMatch ? "matched" : "unknown"}">
+                ${thumb}
+                <div style="flex:1; min-width:0;">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    ${tidBadge}
+                    <strong>${esc(f.name)}</strong>
+                    ${heldBadge}
+                  </div>
+                  <div class="muted" style="font-size:0.78rem;">${esc(details)}</div>
+                </div>
+                <span class="badge ${isMatch ? (f.sticky_held ? "pill-track" : "pill-ok") : "pill-unk"}">${(f.similarity * 100).toFixed(1)}%</span>
+              </div>`;
+          }).join("");
+        }
+
+        // Render recent recognition log
+        const feedWrap = document.getElementById("liveEventFeed");
+        if (!d.recent_events || !d.recent_events.length) {
+          feedWrap.innerHTML = '<span class="muted">No recognitions yet.</span>';
+        } else {
+          feedWrap.innerHTML = d.recent_events.map(ev => {
+            const isMatch = ev.name !== "Unknown";
+            const tStr = new Date(ev.timestamp).toLocaleTimeString();
+            const tidText = ev.track_id !== null && ev.track_id !== undefined ? `Track #${ev.track_id}` : "";
+            const sub = [tidText, ev.id_number, ev.department, `F#${ev.frame}`].filter(Boolean).join(" · ");
+            return `
+              <div class="event-row">
+                <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                  ${ev.thumb_url ? `<img src="${esc(ev.thumb_url)}" style="width:28px;height:28px;border-radius:6px;object-fit:cover;border:1px solid var(--border);" />` : ""}
+                  <div style="min-width:0;">
+                    <div><strong>${esc(ev.name)}</strong> ${ev.sticky_held ? '<span class="badge pill-track" style="padding:1px 6px;font-size:0.7rem;">held</span>' : ''} <span class="muted" style="font-size:0.75rem;">${esc(tStr)}</span></div>
+                    <div class="muted" style="font-size:0.75rem;">${esc(sub)}</div>
+                  </div>
+                </div>
+                <span class="badge ${isMatch ? (ev.sticky_held ? "pill-track" : "pill-ok") : "pill-unk"}">${(ev.similarity * 100).toFixed(1)}%</span>
+              </div>`;
+          }).join("");
+        }
+      } catch (_) {}
+    }
+
+    function refreshAll() {
+      loadHealth();
+      loadFaces();
+      loadVideos();
+      loadJobs();
+      pollStreamStatus();
+    }
+
+    refreshAll();
+    setInterval(loadHealth, 10000);
+    setInterval(() => {
+      if (document.getElementById("tab-pipeline").classList.contains("active")) {
+        pollStreamStatus();
+      }
+    }, 900);
+    setInterval(() => {
+      if (document.getElementById("tab-pipeline").classList.contains("active")) {
+        loadJobs();
+        loadVideos();
+      }
+    }, 5000);
+  </script>
+</body>
+</html>
