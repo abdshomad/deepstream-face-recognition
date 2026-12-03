@@ -23,17 +23,36 @@ class _DetResults:
 
 
 class FaceTracker:
-    """Wraps Ultralytics ByteTrack / BoT-SORT with sticky identity persistence per track_id."""
+    """
+    Wraps Ultralytics ByteTrack / BoT-SORT with compute-preserving FR skipping:
+    - Requires `confirm_hits` consistent matches before locking a track_id.
+    - Once locked, skips FR inference completely until `reverify_interval` frames pass.
+    - For Unknown tracks, applies exponential backoff (offsets 1, 5, 15, 45, then every 60 frames).
+    """
 
-    def __init__(self, tracker_type: str = "bytetrack", sticky_identity: bool = True):
+    UNKNOWN_BACKOFF_DELTAS = (4, 10, 30, 60)  # triggers at relative frames: 1, 5, 15, 45, +60...
+
+    def __init__(
+        self,
+        tracker_type: str = "bytetrack",
+        sticky_identity: bool = True,
+        confirm_hits: int = 2,
+        reverify_interval: int = 150,
+    ):
         self.tracker_type = (tracker_type or "bytetrack").lower()
         self.sticky_identity = sticky_identity
+        self.confirm_hits = max(1, int(confirm_hits))
+        self.reverify_interval = max(0, int(reverify_interval))
         self.tracker = None
-        self.track_identities: Dict[int, dict] = {}
+        self.track_states: Dict[int, dict] = {}
+        self.fr_run = 0
+        self.fr_skipped = 0
         self.reset()
 
     def reset(self):
-        self.track_identities.clear()
+        self.track_states.clear()
+        self.fr_run = 0
+        self.fr_skipped = 0
         if self.tracker_type == "none":
             self.tracker = None
             return
@@ -56,6 +75,26 @@ class FaceTracker:
         else:
             self.tracker_type = "bytetrack"
             self.tracker = BYTETracker(args)
+
+    def invalidate_unknowns(self):
+        """Reset backoff timers for all unlocked/Unknown tracks (e.g., after enrolling a new person)."""
+        for state in self.track_states.values():
+            if not state.get("locked", False):
+                state["unknown_step"] = 0
+                state["next_fr_frame"] = 0
+
+    def invalidate_all_identities(self):
+        """Clear all locked identities & backoffs without losing ByteTrack IDs."""
+        self.track_states.clear()
+
+    def get_fr_stats(self) -> dict:
+        total = self.fr_run + self.fr_skipped
+        saved_pct = round((self.fr_skipped / total) * 100.0, 1) if total > 0 else 0.0
+        return {
+            "fr_run": self.fr_run,
+            "fr_skipped": self.fr_skipped,
+            "fr_saved_pct": saved_pct,
+        }
 
     def update(
         self,
@@ -87,7 +126,6 @@ class FaceTracker:
 
         results = []
         for row in tracked:
-            # row: [x1, y1, x2, y2, track_id, score, cls, det_idx]
             tid = int(row[4])
             det_idx = int(row[7]) if len(row) > 7 else -1
             if 0 <= det_idx < len(detections):
@@ -95,47 +133,121 @@ class FaceTracker:
                 results.append((tid, bbox, det_score, lms))
         return results
 
-    def resolve_identity(
-        self, track_id: Optional[int], recognized_name: str, similarity: float
+    def should_run_fr(self, track_id: Optional[int], frame_idx: int) -> bool:
+        """Decide whether FR inference should run for this track on this frame."""
+        if track_id is None or not self.sticky_identity:
+            return True
+
+        state = self.track_states.get(track_id)
+        if state is None:
+            return True
+
+        if state.get("locked", False):
+            if self.reverify_interval <= 0:
+                return False
+            return (frame_idx - state.get("last_fr_frame", 0)) >= self.reverify_interval
+
+        # If we already have a pending match toward consensus, run immediately to confirm
+        if state.get("pending_hits", 0) > 0:
+            return True
+
+        # Unknown track: check exponential backoff schedule
+        return frame_idx >= state.get("next_fr_frame", 0)
+
+    def get_cached_identity(self, track_id: Optional[int]) -> Tuple[str, float, bool]:
+        """Return cached identity when FR is skipped, and increment fr_skipped counter."""
+        self.fr_skipped += 1
+        if track_id is None:
+            return "Unknown", 0.0, False
+        state = self.track_states.get(track_id)
+        if state is None:
+            return "Unknown", 0.0, False
+        if state.get("locked", False):
+            return state["name"], state["best_sim"], True
+        return state.get("last_name", "Unknown"), state.get("last_sim", 0.0), False
+
+    def record_fr_result(
+        self,
+        track_id: Optional[int],
+        frame_idx: int,
+        recognized_name: str,
+        similarity: float,
     ) -> Tuple[str, float, bool]:
         """
-        Applies sticky identity persistence for a track_id:
-        - If recognized_name != 'Unknown': store/refresh the known person for this track_id.
-        - If recognized_name == 'Unknown' and sticky_identity is enabled and this track_id
-          was already recognized earlier: keep the already recognized person's name!
+        Record a freshly executed FR result for this track_id.
         Returns: (final_name, display_similarity, is_sticky_held)
         """
+        self.fr_run += 1
         if track_id is None or not self.sticky_identity:
             return recognized_name, similarity, False
 
-        prev = self.track_identities.get(track_id)
+        state = self.track_states.setdefault(
+            track_id,
+            {
+                "locked": False,
+                "name": "Unknown",
+                "best_sim": 0.0,
+                "pending_name": None,
+                "pending_hits": 0,
+                "pending_best_sim": 0.0,
+                "last_name": "Unknown",
+                "last_sim": 0.0,
+                "last_fr_frame": frame_idx,
+                "unknown_step": 0,
+                "next_fr_frame": 0,
+            },
+        )
+        state["last_fr_frame"] = frame_idx
 
         if recognized_name != "Unknown":
-            if prev is None:
-                self.track_identities[track_id] = {
-                    "name": recognized_name,
-                    "best_sim": similarity,
-                }
-                return recognized_name, similarity, False
+            state["unknown_step"] = 0
+            state["next_fr_frame"] = frame_idx
 
-            if prev["name"] == recognized_name:
-                if similarity > prev["best_sim"]:
-                    prev["best_sim"] = similarity
-                return recognized_name, similarity, False
+            if state["locked"]:
+                if state["name"] == recognized_name:
+                    if similarity > state["best_sim"]:
+                        state["best_sim"] = similarity
+                    return recognized_name, similarity, False
+                # Different known person on safety re-check: only switch if strictly stronger
+                if similarity > state["best_sim"] + 0.05:
+                    state["name"] = recognized_name
+                    state["best_sim"] = similarity
+                    return recognized_name, similarity, False
+                return state["name"], state["best_sim"], True
 
-            # Different known person matched on same track: only switch if strictly stronger
-            if similarity > prev["best_sim"] + 0.05:
-                self.track_identities[track_id] = {
-                    "name": recognized_name,
-                    "best_sim": similarity,
-                }
-                return recognized_name, similarity, False
+            # Not yet locked: accumulate consensus hits
+            if state["pending_name"] == recognized_name:
+                state["pending_hits"] += 1
+                state["pending_best_sim"] = max(state["pending_best_sim"], similarity)
+            else:
+                state["pending_name"] = recognized_name
+                state["pending_hits"] = 1
+                state["pending_best_sim"] = similarity
 
-            # Keep previous stronger identity
-            return prev["name"], prev["best_sim"], True
+            state["last_name"] = recognized_name
+            state["last_sim"] = similarity
+
+            if state["pending_hits"] >= self.confirm_hits:
+                state["locked"] = True
+                state["name"] = recognized_name
+                state["best_sim"] = state["pending_best_sim"]
+
+            return recognized_name, similarity, False
 
         # recognized_name == "Unknown"
-        if prev is not None:
-            return prev["name"], prev["best_sim"], True
+        if state["locked"]:
+            return state["name"], state["best_sim"], True
+
+        state["pending_name"] = None
+        state["pending_hits"] = 0
+        state["pending_best_sim"] = 0.0
+        state["last_name"] = "Unknown"
+        state["last_sim"] = similarity
+
+        step = state["unknown_step"]
+        deltas = self.UNKNOWN_BACKOFF_DELTAS
+        delay = deltas[step] if step < len(deltas) else deltas[-1]
+        state["unknown_step"] = min(step + 1, len(deltas) - 1)
+        state["next_fr_frame"] = frame_idx + delay
 
         return "Unknown", similarity, False
