@@ -133,6 +133,27 @@ class FaceTracker:
                 results.append((tid, bbox, det_score, lms))
         return results
 
+    def is_locked(self, track_id: Optional[int]) -> bool:
+        """Return True if track_id currently has a locked recognized identity."""
+        if track_id is None:
+            return False
+        state = self.track_states.get(track_id)
+        return bool(state and state.get("locked", False))
+
+    @staticmethod
+    def _boosted_confidence(max_sim: float, hits: int) -> float:
+        """Smoothly boost confidence toward 0.99 as repeated recognitions confirm the same person."""
+        base = max(0.0, min(0.99, float(max_sim)))
+        if hits <= 1:
+            return round(base, 4)
+        boosted = 1.0 - (1.0 - base) * (0.85 ** (hits - 1))
+        return round(min(0.99, boosted), 4)
+
+    @staticmethod
+    def _candidate_evidence(vote: dict) -> float:
+        """Combined cumulative similarity + hit-count weight for conflict recalculation."""
+        return float(vote.get("score_sum", 0.0)) + 0.15 * int(vote.get("hits", 0))
+
     def should_run_fr(self, track_id: Optional[int], frame_idx: int) -> bool:
         """Decide whether FR inference should run for this track on this frame."""
         if track_id is None or not self.sticky_identity:
@@ -157,14 +178,31 @@ class FaceTracker:
     def get_cached_identity(self, track_id: Optional[int]) -> Tuple[str, float, bool]:
         """Return cached identity when FR is skipped, and increment fr_skipped counter."""
         self.fr_skipped += 1
+        name, sim, sticky = self.peek_identity(track_id)
+        if not name:
+            return "Unknown", 0.0, False
+        return name, sim, sticky
+
+    def peek_identity(self, track_id: Optional[int]) -> Tuple[str, float, bool]:
+        """Last real name for this track, without counting a skipped recognition.
+
+        Unknown and not-yet-recognized tracks return an empty name so the caller
+        can keep drawing a scan box instead of flashing a stale Unknown label.
+        """
         if track_id is None:
-            return "Unknown", 0.0, False
+            return "", 0.0, False
         state = self.track_states.get(track_id)
-        if state is None:
-            return "Unknown", 0.0, False
+        if not state:
+            return "", 0.0, False
         if state.get("locked", False):
-            return state["name"], state["best_sim"], True
-        return state.get("last_name", "Unknown"), state.get("last_sim", 0.0), False
+            name = state.get("name") or ""
+            if name and name != "Unknown":
+                return name, float(state.get("best_sim", 0.0)), True
+            return "", 0.0, False
+        name = state.get("last_name") or ""
+        if name and name != "Unknown":
+            return name, float(state.get("last_sim", 0.0)), False
+        return "", 0.0, False
 
     def record_fr_result(
         self,
@@ -187,6 +225,7 @@ class FaceTracker:
                 "locked": False,
                 "name": "Unknown",
                 "best_sim": 0.0,
+                "votes": {},
                 "pending_name": None,
                 "pending_hits": 0,
                 "pending_best_sim": 0.0,
@@ -203,16 +242,25 @@ class FaceTracker:
             state["unknown_step"] = 0
             state["next_fr_frame"] = frame_idx
 
+            votes = state.setdefault("votes", {})
+            v = votes.setdefault(
+                recognized_name,
+                {"hits": 0, "score_sum": 0.0, "max_sim": 0.0},
+            )
+            v["hits"] += 1
+            v["score_sum"] += float(similarity)
+            v["max_sim"] = max(float(v["max_sim"]), float(similarity))
+
             if state["locked"]:
-                if state["name"] == recognized_name:
-                    if similarity > state["best_sim"]:
-                        state["best_sim"] = similarity
-                    return recognized_name, similarity, False
-                # Different known person on safety re-check: only switch if strictly stronger
-                if similarity > state["best_sim"] + 0.05:
-                    state["name"] = recognized_name
-                    state["best_sim"] = similarity
-                    return recognized_name, similarity, False
+                cur_name = state["name"]
+                if cur_name == recognized_name:
+                    boosted = self._boosted_confidence(v["max_sim"], v["hits"])
+                    state["best_sim"] = max(float(state["best_sim"]), boosted)
+                    state["last_name"] = recognized_name
+                    state["last_sim"] = state["best_sim"]
+                    return recognized_name, state["best_sim"], False
+
+                # The first accepted name stays for the rest of this track.
                 return state["name"], state["best_sim"], True
 
             # Not yet locked: accumulate consensus hits
@@ -230,7 +278,8 @@ class FaceTracker:
             if state["pending_hits"] >= self.confirm_hits:
                 state["locked"] = True
                 state["name"] = recognized_name
-                state["best_sim"] = state["pending_best_sim"]
+                state["best_sim"] = self._boosted_confidence(v["max_sim"], v["hits"])
+                return recognized_name, state["best_sim"], False
 
             return recognized_name, similarity, False
 

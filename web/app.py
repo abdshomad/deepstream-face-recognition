@@ -57,7 +57,80 @@ for d in [
     d.mkdir(parents=True, exist_ok=True)
 
 engine = FaceRecognitionEngine(PROJECT_ROOT)
-candidate_clusterer = UnknownCandidateClusterer(PROJECT_ROOT, cluster_threshold=0.45)
+if not engine.legacy_candidates_copied:
+    UnknownCandidateClusterer.copy_legacy_once(PROJECT_ROOT)
+    engine.mark_legacy_candidates_copied()
+candidate_clusterer = UnknownCandidateClusterer(
+    PROJECT_ROOT,
+    cluster_threshold=0.45,
+    model_id=engine.recognizer_id,
+)
+
+
+def _active_threshold(value: Optional[float]) -> float:
+    if value is None:
+        return float(engine.threshold)
+    return max(0.0, min(1.0, float(value)))
+
+
+def _candidate_flags() -> dict:
+    return {
+        model_id: 1 if candidate_clusterer.files_ready(model_id) else 0
+        for model_id in ("webface_r50", "glintr100")
+    }
+
+
+def _apply_threshold_to_streams(saved: float):
+    for slot in multi_stream_mgr.slots:
+        slot.update_config(threshold=saved)
+    with multi_stream_mgr.lock:
+        multi_stream_mgr._cycle_config["threshold"] = saved
+
+
+def _run_recognizer_switch(model_id: str):
+    try:
+        already = (
+            model_id == engine.recognizer_id
+            and engine.gallery_file_ready(model_id)
+            and candidate_clusterer.files_ready(model_id)
+        )
+        if already:
+            engine._set_switch(phase="Already active")
+            return
+        engine.pause_inference()
+        try:
+            prepared = engine.prepare_recognizer(model_id)
+            skipped = list(prepared.get("skipped") or [])
+            if not candidate_clusterer.files_ready(model_id):
+
+                def _sample_progress(done: int, total: int):
+                    engine._set_switch(
+                        samples_done=done,
+                        samples_total=total,
+                        phase=f"Re-embedding candidate samples {done}/{total}",
+                    )
+
+                dropped = candidate_clusterer.rebuild_files(
+                    model_id,
+                    lambda image: engine.embed_largest_face(
+                        prepared["session"], prepared["input_name"], image
+                    ),
+                    _sample_progress,
+                )
+                skipped.extend(dropped)
+                engine._set_switch(skipped=skipped)
+            with engine.lock:
+                engine.commit_recognizer(prepared)
+            candidate_clusterer.activate(model_id)
+            multi_stream_mgr.on_recognizer_switched(engine.threshold)
+        finally:
+            engine.resume_inference()
+    except Exception as exc:
+        engine._set_switch(error=str(exc), phase="Switch failed")
+    finally:
+        engine.finish_switch()
+
+
 analytics_db = SightingsAnalyticsDB(PROJECT_ROOT)
 multi_stream_mgr = MultiStreamManager(
     engine,
@@ -66,6 +139,7 @@ multi_stream_mgr = MultiStreamManager(
     analytics_db=analytics_db,
 )
 stream_mgr = multi_stream_mgr.slots[0]
+multi_stream_mgr.schedule_gallery_claim()
 
 app = FastAPI(title="DeepStream Face Recognition Service", version="1.0.0")
 app.add_middleware(
@@ -114,7 +188,10 @@ async def health():
         "container_name": CONTAINER_NAME,
         "container_running": is_container_running(),
         "docker_image": DOCKER_IMAGE,
-        "inference_backend": f"ONNXRuntime {engine.active_provider} (YOLOv7-Face + WebFace-R50)",
+        "inference_backend": (
+            f"ONNXRuntime {engine.active_provider} (YOLOv7-Face + {engine.recognizer_label})"
+        ),
+        "recognizer": engine.recognizer_id,
         "active_provider": engine.active_provider,
         "engines": {
             "primary_engine": engine.det_sess is not None,
@@ -125,6 +202,35 @@ async def health():
         "enrolled_vectors": len(engine.labels),
         "enrolled_people": len(set(engine.labels)),
     }
+
+
+@app.get("/api/recognizer")
+async def get_recognizer():
+    return engine.recognizer_status(_candidate_flags())
+
+
+@app.post("/api/recognizer/select")
+async def select_recognizer(payload: dict = Body(...)):
+    model_id = str(payload.get("model_id") or "").strip()
+    try:
+        engine.begin_switch(model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    threading.Thread(target=_run_recognizer_switch, args=(model_id,), daemon=True).start()
+    return {"status": "started", "model_id": model_id}
+
+
+@app.patch("/api/recognizer/threshold")
+async def set_recognizer_threshold(payload: dict = Body(...)):
+    try:
+        value = float(payload.get("threshold"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="threshold is required")
+    saved = engine.set_threshold(value)
+    _apply_threshold_to_streams(saved)
+    return {"threshold": saved, "model_id": engine.recognizer_id, "label": engine.recognizer_label}
 
 
 @app.get("/api/poi-libraries")
@@ -236,6 +342,7 @@ async def enroll_faces(
         raise HTTPException(status_code=500, detail=str(e))
 
     multi_stream_mgr.on_face_enrolled()
+    multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "enrolled",
         "name": clean_name,
@@ -291,6 +398,7 @@ async def delete_face(name: str):
         raise HTTPException(status_code=404, detail=str(e))
     multi_stream_mgr.on_faces_changed()
     analytics_db.delete_person(name)
+    multi_stream_mgr.schedule_gallery_claim()
     return res
 
 
@@ -306,6 +414,7 @@ async def remove_face_samples(name: str, payload: dict = Body(...)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     multi_stream_mgr.on_faces_changed()
+    multi_stream_mgr.schedule_gallery_claim()
     return res
 
 
@@ -335,6 +444,7 @@ async def merge_face_profiles(source_name: str, payload: dict = Body(...)):
         raise HTTPException(status_code=400, detail=str(e))
     multi_stream_mgr.on_faces_changed()
     analytics_db.rename_person(source_name, target_name)
+    multi_stream_mgr.schedule_gallery_claim()
     return res
 
 
@@ -434,6 +544,7 @@ async def enroll_from_capture(
 
     removed_alarms = multi_stream_mgr.remove_alarms_by_capture(clean_url, alarm_id.strip() or None)
     multi_stream_mgr.on_face_enrolled()
+    multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "enrolled",
         "mode": mode,
@@ -448,7 +559,11 @@ async def enroll_from_capture(
 async def clear_faces():
     engine.clear_db()
     multi_stream_mgr.on_faces_changed()
-    return {"status": "cleared", "removed": ["face_db.npz", "labels.txt", "face_metadata.json"]}
+    multi_stream_mgr.schedule_gallery_claim()
+    return {
+        "status": "cleared",
+        "removed": ["face_db_webface_r50.npz", "face_db_glintr100.npz", "labels.txt", "face_metadata.json"],
+    }
 
 
 @app.post("/api/recognize/image")
@@ -456,7 +571,7 @@ async def recognize_image(
     file: UploadFile = File(...),
     threshold: Optional[float] = Form(None),
 ):
-    thresh = SIMILARITY_THRESHOLD if threshold is None else float(threshold)
+    thresh = _active_threshold(threshold)
     ext = Path(file.filename or "query.jpg").suffix or ".jpg"
     uid = uuid.uuid4().hex[:10]
     in_path = UPLOAD_RECOGNIZE_DIR / f"in_{uid}{ext}"
@@ -509,7 +624,7 @@ def _run_pipeline_job(job_id: str, source: str, out_path: Path, max_frames: int)
         stats = engine.process_video(
             source=source,
             output_path=out_path,
-            threshold=SIMILARITY_THRESHOLD,
+            threshold=float(engine.threshold),
             max_frames=max_frames,
             progress_cb=_progress,
         )
@@ -613,7 +728,7 @@ async def start_live_stream(
     tracker_type: str = Form("bytetrack"),
     sticky_identity: bool = Form(True),
 ):
-    thresh = SIMILARITY_THRESHOLD if threshold is None else float(threshold)
+    thresh = _active_threshold(threshold)
     source = None
     label = ""
     is_live_stream = False
@@ -706,12 +821,19 @@ async def update_live_stream_config(
     tracker_type: Optional[str] = Form(None),
     sticky_identity: Optional[bool] = Form(None),
 ):
-    return stream_mgr.update_config(
-        threshold=threshold,
+    saved = None
+    if threshold is not None:
+        saved = engine.set_threshold(threshold)
+        _apply_threshold_to_streams(saved)
+    cfg = stream_mgr.update_config(
+        threshold=None,
         loop=loop,
         tracker_type=tracker_type,
         sticky_identity=sticky_identity,
     )
+    if saved is not None:
+        cfg["threshold"] = saved
+    return cfg
 
 
 @app.get("/api/stream/status")
@@ -735,7 +857,7 @@ async def start_all_streams(
     sticky_identity: bool = Form(True),
     force_restart: bool = Form(False),
 ):
-    thresh = SIMILARITY_THRESHOLD if threshold is None else float(threshold)
+    thresh = _active_threshold(threshold)
     return multi_stream_mgr.start_all(
         threshold=thresh,
         loop=loop,
@@ -851,7 +973,7 @@ async def update_stream_preset(preset_id: str, payload: dict = Body(...)):
     labels = payload.get("labels")
     locations = payload.get("locations")
     mode = str(payload.get("mode") or "1x1").strip()
-    thresh = SIMILARITY_THRESHOLD if payload.get("threshold") is None else float(payload["threshold"])
+    thresh = _active_threshold(payload.get("threshold"))
     tracker_type = str(payload.get("tracker_type") or "bytetrack")
     sticky_identity = bool(payload.get("sticky_identity", True))
     if preset_type != "youtube_playlist" and not isinstance(urls, list):
@@ -907,7 +1029,7 @@ async def select_stream_preset(
 ):
     import asyncio
 
-    thresh = SIMILARITY_THRESHOLD if threshold is None else float(threshold)
+    thresh = _active_threshold(threshold)
     try:
         return await asyncio.to_thread(
             multi_stream_mgr.select_preset,
@@ -932,7 +1054,7 @@ async def start_stream_cycle(
 ):
     if slot_id < 0 or slot_id >= len(multi_stream_mgr.slots):
         raise HTTPException(status_code=404, detail=f"Invalid slot_id: {slot_id}")
-    thresh = SIMILARITY_THRESHOLD if threshold is None else float(threshold)
+    thresh = _active_threshold(threshold)
     return multi_stream_mgr.start_cycle(
         slot_id=slot_id,
         threshold=thresh,
@@ -959,7 +1081,7 @@ async def start_slot_stream(
 ):
     if slot_id < 0 or slot_id >= len(multi_stream_mgr.slots):
         raise HTTPException(status_code=404, detail=f"Invalid slot_id: {slot_id}")
-    thresh = SIMILARITY_THRESHOLD if threshold is None else float(threshold)
+    thresh = _active_threshold(threshold)
     return multi_stream_mgr.start_slot(
         slot_id=slot_id,
         source=source,
@@ -982,6 +1104,16 @@ async def stop_slot_stream(slot_id: int):
 @app.get("/api/streams/status")
 async def multi_streams_status():
     return multi_stream_mgr.get_status()
+
+
+@app.get("/api/cache/recognition")
+async def get_recognition_cache_stats():
+    return multi_stream_mgr.rec_cache.get_stats()
+
+
+@app.delete("/api/cache/recognition")
+async def clear_recognition_cache():
+    return multi_stream_mgr.rec_cache.clear()
 
 
 @app.post("/api/streams/overlay")
@@ -1091,6 +1223,7 @@ async def reassign_alarm(
     }
     updated = multi_stream_mgr.reassign_alarm(alarm_id, target_name, person_meta)
     multi_stream_mgr.on_faces_changed()
+    multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "ok",
         "mode": mode,
@@ -1165,6 +1298,7 @@ async def enroll_candidate_sample(
 
     candidate_clusterer._unlink_cand_image(sample.get("url", ""))
     multi_stream_mgr.on_face_enrolled()
+    multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "enrolled",
         "name": clean_target,
@@ -1227,6 +1361,7 @@ async def enroll_candidate(
         candidate_clusterer._unlink_cand_image(s.get("url", ""))
 
     multi_stream_mgr.on_face_enrolled()
+    multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "enrolled",
         "mode": mode,

@@ -5,9 +5,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
+
+from web.recognizers import candidate_paths, legacy_candidate_paths
 
 
 class UnknownCandidateClusterer:
@@ -23,13 +26,14 @@ class UnknownCandidateClusterer:
         cluster_threshold: float = 0.45,
         max_clusters: int = 120,
         max_samples_per_cluster: int = 12,
+        model_id: str = "webface_r50",
     ):
         self.root = project_root
         self.outputs_dir = self.root / "outputs"
         self.cand_img_dir = self.outputs_dir / "candidates"
         self.cand_img_dir.mkdir(parents=True, exist_ok=True)
-        self.json_path = self.outputs_dir / "unknown_candidates.json"
-        self.npz_path = self.outputs_dir / "unknown_candidates.npz"
+        self.model_id = model_id
+        self.json_path, self.npz_path = candidate_paths(self.root, model_id)
 
         self.lock = threading.Lock()
         self.cluster_threshold = float(cluster_threshold)
@@ -159,6 +163,9 @@ class UnknownCandidateClusterer:
         det_score: float = 0.0,
         timestamp: Optional[str] = None,
         library_group: str = "Friends Cast",
+        track_id: Optional[int] = None,
+        slot_id: Optional[int] = None,
+        run_id: Optional[int] = None,
     ) -> Optional[dict]:
         if embedding is None or not capture_url:
             return None
@@ -176,7 +183,14 @@ class UnknownCandidateClusterer:
             "library_group": lg,
             "det_score": round(float(det_score), 4),
             "timestamp": ts,
+            "source_capture_url": capture_url,
         }
+        if track_id is not None:
+            sample["track_id"] = int(track_id)
+        if slot_id is not None:
+            sample["slot_id"] = int(slot_id)
+        if run_id is not None:
+            sample["run_id"] = int(run_id)
 
         with self.lock:
             best_idx = -1
@@ -596,6 +610,119 @@ class UnknownCandidateClusterer:
             "edges": edges,
         }
 
+    def claim_matching_clusters(self, embeddings: np.ndarray, labels: List[str], threshold: float) -> List[dict]:
+        """Drop a whole cluster when its average embedding clears the active threshold."""
+        gallery = np.asarray(embeddings, dtype=np.float32)
+        if gallery.ndim != 2 or gallery.shape[0] == 0 or gallery.shape[1] != 512:
+            return []
+        if len(labels) != gallery.shape[0]:
+            return []
+        norms = np.linalg.norm(gallery, axis=1, keepdims=True)
+        gallery = gallery / np.maximum(norms, 1e-8)
+        threshold = float(threshold)
+        claimed: List[dict] = []
+        with self.lock:
+            kept = []
+            for cluster in self.clusters:
+                centroid = self._normalize(cluster["centroid"])
+                sims = gallery @ centroid
+                best_i = int(np.argmax(sims))
+                best_sim = float(sims[best_i])
+                person = labels[best_i]
+                if person and person != "Unknown" and best_sim >= threshold:
+                    best_sample = max(cluster["samples"], key=lambda s: s.get("det_score", 0.0))
+                    claimed.append(
+                        {
+                            "cluster_id": cluster["id"],
+                            "person_name": person,
+                            "similarity": best_sim,
+                            "capture_url": self._durable_capture(best_sample.get("url", "")),
+                            "camera": best_sample.get("camera") or (cluster["cameras"][0] if cluster.get("cameras") else ""),
+                            "timestamp": best_sample.get("timestamp") or cluster.get("last_seen") or "",
+                            "slot_id": int(best_sample.get("slot_id") or 0),
+                        }
+                    )
+                    for sample in cluster["samples"]:
+                        self._unlink_cand_image(sample.get("url", ""))
+                else:
+                    kept.append(cluster)
+            self.clusters = kept
+            if claimed:
+                self._save_locked(force=True)
+        return claimed
+
+    def take_track_samples(self, slot_id: int, run_id: int, track_id: int) -> List[dict]:
+        """Remove only this playback's samples for one track. Delete a cluster when it is empty."""
+        if run_id is None or track_id is None:
+            return []
+        slot_id = int(slot_id)
+        run_id = int(run_id)
+        track_id = int(track_id)
+        taken: List[dict] = []
+        with self.lock:
+            kept = []
+            changed = False
+            for cluster in self.clusters:
+                keep_samples = []
+                keep_embs = []
+                removed_here = 0
+                for sample, emb in zip(cluster["samples"], cluster["embeddings"]):
+                    if (
+                        sample.get("slot_id") is not None
+                        and sample.get("run_id") == run_id
+                        and int(sample.get("slot_id")) == slot_id
+                        and sample.get("track_id") == track_id
+                    ):
+                        capture_url = sample.get("source_capture_url") or ""
+                        if not capture_url:
+                            capture_url = self._durable_capture(sample.get("url", ""))
+                        taken.append(
+                            {
+                                "id": sample.get("id"),
+                                "capture_url": capture_url,
+                                "source_capture_url": sample.get("source_capture_url") or "",
+                                "camera": sample.get("camera") or "",
+                                "timestamp": sample.get("timestamp") or "",
+                                "slot_id": slot_id,
+                                "det_score": sample.get("det_score", 0.0),
+                            }
+                        )
+                        self._unlink_cand_image(sample.get("url", ""))
+                        removed_here += 1
+                        changed = True
+                    else:
+                        keep_samples.append(sample)
+                        keep_embs.append(emb)
+                if not keep_samples:
+                    continue
+                cluster["samples"] = keep_samples
+                cluster["embeddings"] = keep_embs
+                cluster["centroid"] = self._normalize(np.mean(np.stack(keep_embs, axis=0), axis=0))
+                cluster["sightings"] = max(len(keep_samples), int(cluster.get("sightings", 0)) - removed_here)
+                kept.append(cluster)
+            self.clusters = kept
+            if changed:
+                self._save_locked(force=True)
+        return taken
+
+    def _durable_capture(self, url: str) -> str:
+        """Copy a candidate crop into captures so a sighting still has an image after the cluster is removed."""
+        if not url:
+            return ""
+        if url.startswith("/outputs/captures/"):
+            return url
+        try:
+            src = self.root / url.lstrip("/")
+            if not src.is_file():
+                return url
+            dest_dir = self.outputs_dir / "captures"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"resolved_{uuid.uuid4().hex[:10]}{src.suffix or '.jpg'}"
+            shutil.copy2(src, dest_dir / fname)
+            return f"/outputs/captures/{fname}"
+        except Exception:
+            return url
+
     def dismiss_candidate(self, cid: str) -> bool:
         with self.lock:
             for idx, c in enumerate(self.clusters):
@@ -606,6 +733,166 @@ class UnknownCandidateClusterer:
                     self._save_locked(force=True)
                     return True
         return False
+
+    @staticmethod
+    def copy_legacy_once(project_root: Path) -> None:
+        """Copy the untouched candidate files once into the WebFace-R50 names."""
+        dest_json, dest_npz = candidate_paths(project_root, "webface_r50")
+        legacy_json, legacy_npz = legacy_candidate_paths(project_root)
+        dest_json.parent.mkdir(parents=True, exist_ok=True)
+        if not dest_json.exists() and legacy_json.exists():
+            shutil.copy2(legacy_json, dest_json)
+        if not dest_npz.exists() and legacy_npz.exists():
+            shutil.copy2(legacy_npz, dest_npz)
+
+    def files_ready(self, model_id: str) -> bool:
+        json_path, _npz_path = candidate_paths(self.root, model_id)
+        return json_path.exists()
+
+    def activate(self, model_id: str):
+        with self.lock:
+            self.model_id = model_id
+            self.json_path, self.npz_path = candidate_paths(self.root, model_id)
+            self.clusters = []
+            self._next_num = 1
+            self._load()
+
+    def _sample_image(self, url: str):
+        if not url:
+            return None
+        path = self.root / url.lstrip("/")
+        if not path.is_file():
+            return None
+        image = cv2.imread(str(path))
+        if image is None or image.size == 0:
+            return None
+        return image
+
+    def _clusters_from_json(self, json_path: Path) -> List[dict]:
+        if not json_path.exists():
+            return []
+        try:
+            meta = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        loaded = []
+        for cluster in meta.get("clusters", []):
+            samples = list(cluster.get("samples") or [])
+            if not samples:
+                continue
+            loaded.append(
+                {
+                    "id": cluster.get("id") or uuid.uuid4().hex[:8],
+                    "label": cluster.get("label") or "Candidate",
+                    "library_group": cluster.get("library_group") or "Friends Cast",
+                    "sightings": int(cluster.get("sightings", len(samples))),
+                    "first_seen": cluster.get("first_seen", ""),
+                    "last_seen": cluster.get("last_seen", ""),
+                    "cameras": list(cluster.get("cameras") or []),
+                    "samples": samples,
+                }
+            )
+        return loaded
+
+    def rebuild_files(
+        self,
+        model_id: str,
+        embed_bgr: Callable,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> List[str]:
+        """Re-embed sample images into this model's candidate files.
+
+        Existing model files are left as they are. Samples whose image is missing
+        or has no detectable face are dropped from the new file.
+        """
+        dest_json, dest_npz = candidate_paths(self.root, model_id)
+        if dest_json.exists():
+            return []
+
+        with self.lock:
+            self._save_locked(force=True)
+            if self.clusters:
+                source = []
+                for cluster in self.clusters:
+                    source.append(
+                        {
+                            "id": cluster["id"],
+                            "label": cluster["label"],
+                            "library_group": cluster.get("library_group") or "Friends Cast",
+                            "sightings": cluster["sightings"],
+                            "first_seen": cluster["first_seen"],
+                            "last_seen": cluster["last_seen"],
+                            "cameras": list(cluster["cameras"]),
+                            "samples": list(cluster["samples"]),
+                        }
+                    )
+            else:
+                r50_json, _r50_npz = candidate_paths(self.root, "webface_r50")
+                legacy_json, _legacy_npz = legacy_candidate_paths(self.root)
+                source = self._clusters_from_json(r50_json) or self._clusters_from_json(legacy_json)
+
+        sample_count = sum(len(cluster["samples"]) for cluster in source)
+        dropped: List[str] = []
+        built = []
+        emb_dict: Dict[str, np.ndarray] = {}
+        done = 0
+        for cluster in source:
+            kept_samples = []
+            kept_embs = []
+            for sample in cluster["samples"]:
+                done += 1
+                if progress:
+                    progress(done, sample_count)
+                image = self._sample_image(str(sample.get("url") or ""))
+                if image is None:
+                    dropped.append(f"{cluster['label']}: missing image")
+                    continue
+                feat = embed_bgr(image)
+                if feat is None:
+                    dropped.append(f"{cluster['label']}: no face detected")
+                    continue
+                vec = self._normalize(feat)
+                if vec.size != 512:
+                    dropped.append(f"{cluster['label']}: bad embedding")
+                    continue
+                kept_samples.append(sample)
+                kept_embs.append(vec)
+                emb_dict[f"{cluster['id']}_{sample['id']}"] = vec.astype(np.float32)
+            if not kept_samples:
+                continue
+            built.append({**cluster, "samples": kept_samples, "embeddings": kept_embs})
+
+        meta_clusters = []
+        for cluster in built:
+            meta_clusters.append(
+                {
+                    "id": cluster["id"],
+                    "label": cluster["label"],
+                    "library_group": cluster.get("library_group") or "Friends Cast",
+                    "sightings": cluster["sightings"],
+                    "first_seen": cluster["first_seen"],
+                    "last_seen": cluster["last_seen"],
+                    "cameras": cluster["cameras"],
+                    "samples": cluster["samples"],
+                }
+            )
+        payload = {
+            "cluster_threshold": self.cluster_threshold,
+            "next_num": self._next_num,
+            "model_id": model_id,
+            "clusters": meta_clusters,
+        }
+        dest_json.parent.mkdir(parents=True, exist_ok=True)
+        tmp_json = dest_json.with_suffix(".json.tmp")
+        tmp_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_json.replace(dest_json)
+        if emb_dict:
+            partial = dest_npz.with_name(dest_npz.name + ".partial.npz")
+            np.savez(str(partial), **emb_dict)
+            partial.replace(dest_npz)
+        elif dest_npz.exists():
+            dest_npz.unlink(missing_ok=True)
+        return dropped
 
     def clear_all(self) -> int:
         with self.lock:

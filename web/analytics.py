@@ -105,6 +105,22 @@ class SightingsAnalyticsDB:
             )
             self.conn.commit()
 
+    def adopt_unknown_sighting(self, capture_url: str, person_name: str, similarity: float) -> bool:
+        """Turn an existing unknown capture into a known sighting. The crop is not re-enrolled."""
+        if not capture_url or not person_name:
+            return False
+        with self.lock:
+            cur = self.conn.execute(
+                """
+                UPDATE sightings
+                SET person_name = ?, is_unknown = 0, similarity = ?
+                WHERE capture_url = ? AND is_unknown = 1
+                """,
+                (person_name, round(float(similarity), 2), capture_url),
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+
     def rename_person(self, old_name: str, new_name: str):
         if not old_name or not new_name or old_name == new_name:
             return

@@ -1,9 +1,12 @@
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -11,6 +14,14 @@ from typing import Callable, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 import onnxruntime as ort
+
+from web.recognizers import (
+    RECOGNIZERS,
+    download_glintr100,
+    gallery_path,
+    legacy_gallery_path,
+    onnx_path,
+)
 
 ARCFACE_REF_LANDMARKS = np.array(
     [
@@ -30,14 +41,37 @@ class FaceRecognitionEngine:
         self.det_path = (
             self.root / "samples" / "models" / "Primary_Detector" / "yolov7-tiny41-nms.onnx"
         )
-        self.rec_path = (
-            self.root
-            / "samples"
-            / "models"
-            / "Secondary_Recognition"
-            / "webface_r50_norm_dynamic_simplify_cleanup.onnx"
-        )
-        self.db_path = self.root / "outputs" / "face_db.npz"
+        self.recognizer_cfg_path = self.root / "outputs" / "recognizer.json"
+        self.recognizer_id = "webface_r50"
+        self.thresholds: Dict[str, float] = {
+            "webface_r50": 0.40,
+            "glintr100": 0.40,
+        }
+        self.legacy_gallery_copied = False
+        self.legacy_candidates_copied = False
+        self.startup_note = ""
+        self._switch_guard = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._switch: Dict[str, object] = {
+            "running": False,
+            "target": "",
+            "phase": "",
+            "error": "",
+            "skipped": [],
+            "photos_done": 0,
+            "photos_total": 0,
+            "samples_done": 0,
+            "samples_total": 0,
+        }
+        self._infer_cv = threading.Condition()
+        self._infer_paused = False
+        self._infer_threads = 0
+        self._infer_local = threading.local()
+        self._load_recognizer_cfg()
+        self._ensure_r50_gallery_copy()
+        self._fallback_if_active_unavailable()
+        self.rec_path = onnx_path(self.root, self.recognizer_id)
+        self.db_path = gallery_path(self.root, self.recognizer_id)
         self.meta_path = self.root / "outputs" / "face_metadata.json"
         self.poi_path = self.root / "outputs" / "poi_libraries.json"
         self.thumb_dir = self.root / "outputs" / "thumbnails"
@@ -51,6 +85,8 @@ class FaceRecognitionEngine:
         self.rec_input_name = "input.1"
         self.active_provider = "CPU"
         self.providers = ort.get_available_providers()
+        self._sess_opts: Optional[ort.SessionOptions] = None
+        self._ort_providers: list = []
         self._load_models()
 
         self.embeddings = np.zeros((0, 512), dtype=np.float32)
@@ -71,6 +107,7 @@ class FaceRecognitionEngine:
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self._sess_opts = sess_opts
 
         preferred = []
         if "CUDAExecutionProvider" in self.providers:
@@ -84,6 +121,7 @@ class FaceRecognitionEngine:
                 )
             )
         preferred.append("CPUExecutionProvider")
+        self._ort_providers = preferred
 
         if self.det_path.exists():
             self.det_sess = ort.InferenceSession(
@@ -91,10 +129,7 @@ class FaceRecognitionEngine:
             )
             self.det_input_name = self.det_sess.get_inputs()[0].name
         if self.rec_path.exists():
-            self.rec_sess = ort.InferenceSession(
-                str(self.rec_path), sess_options=sess_opts, providers=preferred
-            )
-            self.rec_input_name = self.rec_sess.get_inputs()[0].name
+            self.rec_sess, self.rec_input_name = self._open_rec_session(self.rec_path)
 
         if self.det_sess is not None and "CUDAExecutionProvider" in self.det_sess.get_providers():
             self.active_provider = "CUDA GPU"
@@ -114,6 +149,372 @@ class FaceRecognitionEngine:
 
     def is_ready(self) -> bool:
         return self.det_sess is not None and self.rec_sess is not None
+
+    @property
+    def threshold(self) -> float:
+        return float(self.thresholds.get(self.recognizer_id, 0.40))
+
+    @property
+    def recognizer_label(self) -> str:
+        return str(RECOGNIZERS.get(self.recognizer_id, {}).get("label", self.recognizer_id))
+
+    def _clamp_threshold(self, value: float) -> float:
+        return max(0.0, min(1.0, float(value)))
+
+    def _load_recognizer_cfg(self):
+        default = self._clamp_threshold(float(os.getenv("SIMILARITY_THRESHOLD", "0.40")))
+        self.thresholds = {"webface_r50": default, "glintr100": default}
+        if not self.recognizer_cfg_path.exists():
+            return
+        try:
+            data = json.loads(self.recognizer_cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        active = str(data.get("active") or "")
+        if active in RECOGNIZERS:
+            self.recognizer_id = active
+        for key, value in (data.get("thresholds") or {}).items():
+            if key in self.thresholds:
+                try:
+                    self.thresholds[key] = self._clamp_threshold(value)
+                except (TypeError, ValueError):
+                    pass
+        self.legacy_gallery_copied = bool(data.get("legacy_gallery_copied"))
+        self.legacy_candidates_copied = bool(data.get("legacy_candidates_copied"))
+
+    def _save_recognizer_cfg(self):
+        self.recognizer_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "active": self.recognizer_id,
+            "legacy_gallery_copied": self.legacy_gallery_copied,
+            "legacy_candidates_copied": self.legacy_candidates_copied,
+            "thresholds": self.thresholds,
+        }
+        tmp = self.recognizer_cfg_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(self.recognizer_cfg_path)
+
+    def _ensure_r50_gallery_copy(self):
+        """Copy outputs/face_db.npz once. Later clears must not restore it."""
+        if self.legacy_gallery_copied:
+            return
+        dest = gallery_path(self.root, "webface_r50")
+        legacy = legacy_gallery_path(self.root)
+        if not dest.exists() and legacy.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy, dest)
+        self.legacy_gallery_copied = True
+        self._save_recognizer_cfg()
+
+    def mark_legacy_candidates_copied(self):
+        self.legacy_candidates_copied = True
+        self._save_recognizer_cfg()
+
+    def _fallback_if_active_unavailable(self):
+        if self.recognizer_id == "webface_r50":
+            return
+        weights = onnx_path(self.root, self.recognizer_id)
+        gallery = gallery_path(self.root, self.recognizer_id)
+        if weights.exists() and gallery.exists():
+            return
+        self.startup_note = (
+            f"{RECOGNIZERS[self.recognizer_id]['label']} is selected but its "
+            "weights or gallery file is missing. Staying on WebFace-R50."
+        )
+        self.recognizer_id = "webface_r50"
+        self._save_recognizer_cfg()
+
+    def set_threshold(self, value: float) -> float:
+        saved = self._clamp_threshold(value)
+        self.thresholds[self.recognizer_id] = saved
+        self._save_recognizer_cfg()
+        return saved
+
+    def enter_inference(self):
+        depth = getattr(self._infer_local, "depth", 0)
+        if depth == 0:
+            with self._infer_cv:
+                while self._infer_paused:
+                    self._infer_cv.wait()
+                self._infer_threads += 1
+        self._infer_local.depth = depth + 1
+
+    def exit_inference(self):
+        depth = getattr(self._infer_local, "depth", 0)
+        if depth <= 0:
+            return
+        self._infer_local.depth = depth - 1
+        if depth == 1:
+            with self._infer_cv:
+                self._infer_threads = max(0, self._infer_threads - 1)
+                if self._infer_threads == 0:
+                    self._infer_cv.notify_all()
+
+    @contextmanager
+    def inference_slot(self):
+        self.enter_inference()
+        try:
+            yield
+        finally:
+            self.exit_inference()
+
+    def pause_inference(self):
+        with self._infer_cv:
+            self._infer_paused = True
+            while self._infer_threads > 0:
+                self._infer_cv.wait()
+
+    def resume_inference(self):
+        with self._infer_cv:
+            self._infer_paused = False
+            self._infer_cv.notify_all()
+
+    def _open_rec_session(self, path: Path) -> Tuple[ort.InferenceSession, str]:
+        session = ort.InferenceSession(
+            str(path), sess_options=self._sess_opts, providers=self._ort_providers
+        )
+        input_name = session.get_inputs()[0].name
+        try:
+            dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
+            session.run(None, {input_name: dummy})
+        except Exception:
+            pass
+        return session, input_name
+
+    def _set_switch(self, **fields):
+        with self._status_lock:
+            self._switch.update(fields)
+
+    def begin_switch(self, model_id: str):
+        if model_id not in RECOGNIZERS:
+            raise ValueError(f"Unknown recognizer: {model_id}")
+        if not self._switch_guard.acquire(blocking=False):
+            raise RuntimeError("A model switch is already running")
+        self._set_switch(
+            running=True,
+            target=model_id,
+            phase="Starting",
+            error="",
+            skipped=[],
+            photos_done=0,
+            photos_total=0,
+            samples_done=0,
+            samples_total=0,
+        )
+
+    def finish_switch(self):
+        self._set_switch(running=False)
+        if self._switch_guard.locked():
+            self._switch_guard.release()
+
+    def gallery_file_ready(self, model_id: str) -> bool:
+        return gallery_path(self.root, model_id).exists()
+
+    def _url_to_path(self, url: str) -> Optional[Path]:
+        if not url:
+            return None
+        path = self.root / url.lstrip("/")
+        return path if path.is_file() else None
+
+    def _enroll_photo_jobs(self) -> List[Tuple[str, Path]]:
+        jobs: List[Tuple[str, Path]] = []
+        seen = set()
+        for name, meta in self.metadata.items():
+            for photo in meta.get("photos") or []:
+                path = self._url_to_path(str(photo.get("photo_url") or ""))
+                if path is None or str(path) in seen:
+                    continue
+                seen.add(str(path))
+                jobs.append((name, path))
+        enroll_dir = self.root / "outputs" / "uploads" / "enroll"
+        if enroll_dir.is_dir():
+            names = list(self.metadata.keys())
+            for path in sorted(enroll_dir.iterdir()):
+                if not path.is_file() or str(path) in seen:
+                    continue
+                matched = ""
+                matched_len = -1
+                for name in names:
+                    prefix = name.replace(" ", "_") + "_"
+                    if path.name.startswith(prefix) and len(prefix) > matched_len:
+                        matched = name
+                        matched_len = len(prefix)
+                if matched:
+                    seen.add(str(path))
+                    jobs.append((matched, path))
+        return jobs
+
+    def _write_gallery(self, path: Path, embeddings: np.ndarray, labels: List[str]):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".partial.npz")
+        np.savez(
+            str(partial),
+            embeddings=embeddings.astype(np.float32),
+            labels=np.array(labels, dtype=str),
+        )
+        partial.replace(path)
+
+    def _read_gallery(self, path: Path) -> Tuple[np.ndarray, List[str]]:
+        data = np.load(str(path), allow_pickle=False)
+        embeddings = data["embeddings"].astype(np.float32)
+        labels = [str(x) for x in data["labels"].tolist()]
+        return embeddings, labels
+
+    def embed_largest_face(
+        self,
+        session: ort.InferenceSession,
+        input_name: str,
+        bgr_img: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        """Embed the largest face using a session that is not yet active."""
+        if bgr_img is None or bgr_img.size == 0:
+            return None
+        dets = self._detect_faces_impl(bgr_img, conf_thresh=0.2)
+        if not dets:
+            return None
+        _bbox, _score, lms = max(
+            dets, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1])
+        )
+        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+        aligned = self._align_and_preprocess(rgb, lms)
+        feats = self._embed_aligned(session, input_name, [aligned])
+        if len(feats) == 0:
+            return None
+        return feats[0]
+
+    def _embed_aligned(
+        self,
+        session: ort.InferenceSession,
+        input_name: str,
+        aligned_crops: List[np.ndarray],
+    ) -> np.ndarray:
+        if not aligned_crops:
+            return np.zeros((0, 512), dtype=np.float32)
+        batch = np.stack(aligned_crops, axis=0).astype(np.float32)
+        feats = session.run(None, {input_name: batch})[0].astype(np.float32)
+        norms = np.linalg.norm(feats, axis=1, keepdims=True) + 1e-8
+        return feats / norms
+
+    def prepare_recognizer(self, model_id: str) -> dict:
+        """Download weights if needed and build the gallery file. Does not activate."""
+        spec = RECOGNIZERS[model_id]
+        weights = onnx_path(self.root, model_id)
+        if model_id == "glintr100" and not (weights.exists() and weights.stat().st_size > 1_000_000):
+            download_glintr100(weights, progress=lambda msg: self._set_switch(phase=msg))
+        if not weights.exists():
+            raise FileNotFoundError(f"Missing recognizer weights: {weights.name}")
+
+        self._set_switch(phase=f"Loading {spec['label']}")
+        session, input_name = self._open_rec_session(weights)
+        dest = gallery_path(self.root, model_id)
+        skipped: List[str] = []
+        if dest.exists():
+            self._set_switch(phase=f"Loading saved {spec['label']} gallery")
+            embeddings, labels = self._read_gallery(dest)
+        else:
+            embeddings, labels, skipped = self._rebuild_gallery(session, input_name, dest)
+        self._set_switch(skipped=skipped)
+        return {
+            "model_id": model_id,
+            "session": session,
+            "input_name": input_name,
+            "onnx": weights,
+            "embeddings": embeddings,
+            "labels": labels,
+            "skipped": skipped,
+        }
+
+    def _rebuild_gallery(
+        self,
+        session: ort.InferenceSession,
+        input_name: str,
+        dest: Path,
+    ) -> Tuple[np.ndarray, List[str], List[str]]:
+        jobs = self._enroll_photo_jobs()
+        self._set_switch(phase="Re-embedding enroll photos", photos_total=len(jobs), photos_done=0)
+        vectors = []
+        labels: List[str] = []
+        skipped: List[str] = []
+        for index, (name, path) in enumerate(jobs, start=1):
+            self._set_switch(photos_done=index, phase=f"Re-embedding enroll photos {index}/{len(jobs)}")
+            image = cv2.imread(str(path))
+            if image is None:
+                skipped.append(f"{path.name}: unreadable image")
+                continue
+            vec = self.embed_largest_face(session, input_name, image)
+            if vec is None:
+                skipped.append(f"{path.name}: no face detected")
+                continue
+            vectors.append(vec)
+            labels.append(name)
+        if vectors:
+            embeddings = np.vstack(vectors).astype(np.float32)
+        else:
+            embeddings = np.zeros((0, 512), dtype=np.float32)
+        self._write_gallery(dest, embeddings, labels)
+        return embeddings, labels, skipped
+
+    def commit_recognizer(self, prepared: dict):
+        """Swap the live session only after the gallery file is complete."""
+        model_id = prepared["model_id"]
+        with self.lock:
+            self.rec_sess = prepared["session"]
+            self.rec_input_name = prepared["input_name"]
+            self.rec_path = prepared["onnx"]
+            self.recognizer_id = model_id
+            self.db_path = gallery_path(self.root, model_id)
+            self.embeddings = prepared["embeddings"]
+            self.labels = list(prepared["labels"])
+            if self.rec_sess is not None and "CUDAExecutionProvider" in self.rec_sess.get_providers():
+                self.active_provider = "CUDA GPU"
+            elif self.det_sess is not None and "CUDAExecutionProvider" in self.det_sess.get_providers():
+                self.active_provider = "CUDA GPU"
+            self.labels_path.write_text("\n".join(self.labels) + ("\n" if self.labels else ""))
+            self._save_recognizer_cfg()
+        self._set_switch(phase=f"{RECOGNIZERS[model_id]['label']} is active", error="")
+
+    def recognizer_status(self, candidate_counts: Optional[Dict[str, int]] = None) -> dict:
+        counts = candidate_counts or {}
+        with self._status_lock:
+            switch = dict(self._switch)
+            switch["skipped"] = list(self._switch.get("skipped") or [])
+        models = []
+        for model_id, spec in RECOGNIZERS.items():
+            weights = onnx_path(self.root, model_id)
+            gallery = gallery_path(self.root, model_id)
+            vectors = None
+            if model_id == self.recognizer_id:
+                vectors = int(len(self.labels))
+            elif gallery.exists():
+                try:
+                    vectors = int(np.load(str(gallery), allow_pickle=False)["embeddings"].shape[0])
+                except Exception:
+                    vectors = None
+            models.append(
+                {
+                    "id": model_id,
+                    "label": spec["label"],
+                    "description": spec["description"],
+                    "license": spec["license"],
+                    "weights_ready": weights.exists(),
+                    "gallery_ready": gallery.exists(),
+                    "gallery_file": gallery.name,
+                    "vectors": vectors,
+                    "threshold": self.thresholds.get(model_id, 0.40),
+                    "active": model_id == self.recognizer_id,
+                    "candidate_file_ready": bool(counts.get(model_id)),
+                }
+            )
+        return {
+            "active": self.recognizer_id,
+            "label": self.recognizer_label,
+            "threshold": self.threshold,
+            "startup_note": self.startup_note,
+            "enrolled_vectors": len(self.labels),
+            "enrolled_people": len(set(self.labels)),
+            "models": models,
+            "switch": switch,
+        }
 
     def _load_db(self):
         if self.db_path.exists():
@@ -366,9 +767,13 @@ class FaceRecognitionEngine:
             self.embeddings = np.zeros((0, 512), dtype=np.float32)
             self.labels = []
             self.metadata = {}
-            for p in [self.db_path, self.labels_path, self.meta_path]:
-                if p.exists():
-                    p.unlink()
+            for model_id in RECOGNIZERS:
+                path = gallery_path(self.root, model_id)
+                if path.exists():
+                    path.unlink()
+            for path in [self.labels_path, self.meta_path]:
+                if path.exists():
+                    path.unlink()
 
     def _resolve_primary_photo(self, meta: dict) -> Tuple[Optional[str], Optional[str], int]:
         photos = meta.get("photos", [])
@@ -386,13 +791,39 @@ class FaceRecognitionEngine:
 
     def extract_embedding_from_image(self, image_path: Path) -> Optional[np.ndarray]:
         img = cv2.imread(str(image_path))
-        if img is None:
+        if img is None or img.size == 0:
             return None
-        dets = self.detect_faces(img, conf_thresh=0.15)
+        feat = self._embed_largest_face(img, 0.15)
+        if feat is not None:
+            return feat
+        # A saved capture is often a face that already fills the thumbnail.
+        # Padding gives the detector a border so that face can be found.
+        height, width = img.shape[:2]
+        pad = max(height, width)
+        padded = cv2.copyMakeBorder(
+            img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+        )
+        feat = self._embed_largest_face(padded, 0.10)
+        if feat is not None:
+            return feat
+        if max(height, width) <= 220:
+            return self._embed_as_face_crop(img)
+        return None
+
+    def _embed_largest_face(self, img: np.ndarray, conf: float) -> Optional[np.ndarray]:
+        dets = self.detect_faces(img, conf_thresh=conf)
         if not dets:
             return None
-        _, _, lms = max(dets, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1]))
-        return self.extract_embedding(img, lms)
+        _, _, landmarks = max(dets, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1]))
+        return self.extract_embedding(img, landmarks)
+
+    def _embed_as_face_crop(self, img: np.ndarray) -> np.ndarray:
+        """Embed a thumbnail that is already a face crop, using a standard 5-point layout."""
+        height, width = img.shape[:2]
+        landmarks = ARCFACE_REF_LANDMARKS.copy()
+        landmarks[:, 0] *= width / 112.0
+        landmarks[:, 1] *= height / 112.0
+        return self.extract_embedding(img, landmarks)
 
     def top_matches_for_embedding(
         self,
@@ -739,6 +1170,12 @@ class FaceRecognitionEngine:
     def detect_faces(
         self, bgr_img: np.ndarray, conf_thresh: float = 0.25
     ) -> List[Tuple[np.ndarray, float, np.ndarray]]:
+        with self.inference_slot():
+            return self._detect_faces_impl(bgr_img, conf_thresh)
+
+    def _detect_faces_impl(
+        self, bgr_img: np.ndarray, conf_thresh: float = 0.25
+    ) -> List[Tuple[np.ndarray, float, np.ndarray]]:
         if self.det_sess is None:
             raise RuntimeError("Detector ONNX model is not loaded")
 
@@ -790,6 +1227,68 @@ class FaceRecognitionEngine:
     def extract_embedding(self, bgr_img: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
         return self.extract_embeddings_batch(bgr_img, [landmarks])[0]
 
+    @staticmethod
+    def estimate_head_pose(lms: np.ndarray) -> Tuple[float, float, float]:
+        """Estimate (yaw_deg, pitch_deg, roll_deg) from 5-point facial landmarks.
+
+        Landmarks order: [left_eye, right_eye, nose, left_mouth, right_mouth].
+        Returns signed degrees:
+          - yaw_deg:   left/right turn (0 = frontal)
+          - pitch_deg: up/down tilt (+ = looking up, - = looking down, 0 = frontal)
+          - roll_deg:  in-plane head tilt (+ = clockwise, - = counter-clockwise)
+        """
+        pts = np.asarray(lms, dtype=np.float32).reshape(5, 2)
+        le, re, nose, lm, rm = pts[0], pts[1], pts[2], pts[3], pts[4]
+
+        dx = float(re[0] - le[0])
+        dy = float(re[1] - le[1])
+        eye_dist = float(np.hypot(dx, dy))
+        if eye_dist < 1e-3:
+            return 0.0, 0.0, 0.0
+
+        roll_rad = float(np.arctan2(dy, dx))
+        roll_deg = float(np.degrees(roll_rad))
+
+        # De-rotate landmarks around eye midpoint so yaw & pitch are roll-invariant
+        eye_mid = 0.5 * (le + re)
+        c = float(np.cos(-roll_rad))
+        s = float(np.sin(-roll_rad))
+
+        def _rot(p: np.ndarray) -> Tuple[float, float]:
+            px = float(p[0] - eye_mid[0])
+            py = float(p[1] - eye_mid[1])
+            return px * c - py * s, px * s + py * c
+
+        nose_x, nose_y = _rot(nose)
+        _, lm_y = _rot(lm)
+        _, rm_y = _rot(rm)
+        mouth_mid_y = 0.5 * (lm_y + rm_y)
+
+        # Yaw from horizontal nose displacement relative to inter-ocular distance
+        yaw_deg = float(np.degrees(np.arctan2(nose_x, 0.55 * eye_dist)))
+
+        # Pitch from vertical nose ratio between eye line and mouth line (frontal ~ 0.50)
+        eye_to_mouth = max(eye_dist * 0.35, mouth_mid_y)
+        nose_ratio = nose_y / eye_to_mouth
+        pitch_deg = float(np.degrees(np.arctan2(0.50 - nose_ratio, 0.45)))
+
+        return (
+            round(float(np.clip(yaw_deg, -90.0, 90.0)), 1),
+            round(float(np.clip(pitch_deg, -90.0, 90.0)), 1),
+            round(float(np.clip(roll_deg, -90.0, 90.0)), 1),
+        )
+
+    def align_face_rgb(self, rgb_img: np.ndarray, lms: np.ndarray) -> np.ndarray:
+        """Align and preprocess a single face from an RGB image into a (3, 112, 112) float32 tensor."""
+        return self._align_and_preprocess(rgb_img, lms)
+
+    def extract_embeddings_from_aligned(self, aligned_crops: List[np.ndarray]) -> np.ndarray:
+        """Run a single batched ONNX recognition inference on pre-aligned (3, 112, 112) face tensors."""
+        with self.inference_slot():
+            if self.rec_sess is None:
+                raise RuntimeError("Recognition ONNX model is not loaded")
+            return self._embed_aligned(self.rec_sess, self.rec_input_name, aligned_crops)
+
     def extract_embeddings_batch(
         self, bgr_img: np.ndarray, landmarks_list: List[np.ndarray]
     ) -> np.ndarray:
@@ -799,14 +1298,14 @@ class FaceRecognitionEngine:
             return np.zeros((0, 512), dtype=np.float32)
 
         rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-        batch = np.stack(
-            [self._align_and_preprocess(rgb, lms) for lms in landmarks_list], axis=0
-        ).astype(np.float32)
-        feats = self.rec_sess.run(None, {self.rec_input_name: batch})[0].astype(np.float32)
-        norms = np.linalg.norm(feats, axis=1, keepdims=True) + 1e-8
-        return feats / norms
+        aligned = [self._align_and_preprocess(rgb, lms) for lms in landmarks_list]
+        return self.extract_embeddings_from_aligned(aligned)
 
     def match_embedding(self, feat: np.ndarray, threshold: float) -> Tuple[str, float]:
+        with self.inference_slot():
+            return self._match_embedding_impl(feat, threshold)
+
+    def _match_embedding_impl(self, feat: np.ndarray, threshold: float) -> Tuple[str, float]:
         if len(self.labels) == 0 or self.embeddings.shape[0] == 0:
             return "Unknown", 0.0
         sims = self.embeddings @ feat
@@ -815,6 +1314,70 @@ class FaceRecognitionEngine:
         if best_sim >= threshold:
             return self.labels[best_idx], best_sim
         return "Unknown", best_sim
+
+    def match_embedding_batch(
+        self, feats: np.ndarray, threshold: float
+    ) -> Tuple[str, float, np.ndarray]:
+        with self.inference_slot():
+            return self._match_embedding_batch_impl(feats, threshold)
+
+    def _match_embedding_batch_impl(
+        self, feats: np.ndarray, threshold: float
+    ) -> Tuple[str, float, np.ndarray]:
+        """
+        Combine N normalized embeddings for the same track_id using both:
+        1) L2-normalized mean (centroid) embedding (reduces pose/blur noise)
+        2) Individual per-crop best similarity (preserves sharp frontal frames)
+        Returns: (best_name, best_sim, representative_embedding)
+        """
+        if feats is None or len(feats) == 0:
+            return "Unknown", 0.0, np.zeros(512, dtype=np.float32)
+
+        arr = np.asarray(feats, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+
+        mean_vec = np.mean(arr, axis=0).astype(np.float32)
+        mean_norm = float(np.linalg.norm(mean_vec)) + 1e-8
+        mean_feat = mean_vec / mean_norm
+
+        if len(self.labels) == 0 or self.embeddings.shape[0] == 0:
+            return "Unknown", 0.0, mean_feat
+
+        mean_name, mean_sim = self._match_embedding_impl(mean_feat, threshold)
+
+        # Score all individual crops in one matrix multiplication: (N, D) @ (D, M) -> (N, M)
+        sims_mat = arr @ self.embeddings.T
+        best_db_idxs = np.argmax(sims_mat, axis=1)
+        best_crop_sims = sims_mat[np.arange(len(arr)), best_db_idxs]
+        top_crop_i = int(np.argmax(best_crop_sims))
+        top_crop_sim = float(best_crop_sims[top_crop_i])
+        top_crop_name = self.labels[int(best_db_idxs[top_crop_i])] if top_crop_sim >= threshold else "Unknown"
+        top_crop_feat = arr[top_crop_i]
+
+        if mean_name != "Unknown":
+            if top_crop_name == mean_name:
+                return mean_name, max(mean_sim, top_crop_sim), mean_feat
+            if top_crop_name != "Unknown" and top_crop_sim > mean_sim + 0.08:
+                return top_crop_name, top_crop_sim, top_crop_feat
+            return mean_name, mean_sim, mean_feat
+
+        if top_crop_name != "Unknown":
+            return top_crop_name, top_crop_sim, top_crop_feat
+
+        return "Unknown", max(mean_sim, top_crop_sim), mean_feat
+
+    def get_db_fingerprint(self) -> str:
+        """Return a short deterministic hash of the current face database (labels + embeddings)."""
+        with self.lock:
+            h = hashlib.sha1()
+            h.update(f"model={self.recognizer_id};n={len(self.labels)};".encode("utf-8"))
+            if self.labels:
+                h.update("|".join(self.labels).encode("utf-8"))
+            if self.embeddings is not None and self.embeddings.shape[0] > 0:
+                emb_sig = float(np.sum(self.embeddings[:, :8]))
+                h.update(f";s={self.embeddings.shape[0]}x{self.embeddings.shape[1]}:{emb_sig:.4f}".encode("utf-8"))
+            return h.hexdigest()[:16]
 
     def enroll_images(
         self,
@@ -1011,39 +1574,43 @@ class FaceRecognitionEngine:
         annotated = img.copy()
         faces = []
 
-        with self.lock:
-            for bbox, det_score, lms in dets:
-                feat = self.extract_embedding(img, lms)
-                name, sim = self.match_embedding(feat, threshold)
-                x1, y1, x2, y2 = [int(v) for v in bbox]
-                color = (46, 204, 113) if name != "Unknown" else (60, 76, 231)
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                tag = f"{name} ({sim:.2f})"
-                (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                ty = max(th + 8, y1)
-                cv2.rectangle(annotated, (x1, ty - th - 8), (x1 + tw + 8, ty), color, -1)
-                cv2.putText(
-                    annotated,
-                    tag,
-                    (x1 + 4, ty - 4),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (255, 255, 255),
-                    2,
-                )
-                meta = self.metadata.get(name, {}) if name != "Unknown" else {}
-                faces.append(
-                    {
-                        "name": name,
-                        "similarity": round(sim, 4),
-                        "det_score": round(det_score, 4),
-                        "bbox": [x1, y1, x2, y2],
-                        "id_number": meta.get("id_number", ""),
-                        "department": meta.get("department", ""),
-                        "notes": meta.get("notes", ""),
-                    }
-                )
-            total = len(self.labels)
+        self.enter_inference()
+        try:
+            with self.lock:
+                for bbox, det_score, lms in dets:
+                    feat = self.extract_embedding(img, lms)
+                    name, sim = self.match_embedding(feat, threshold)
+                    x1, y1, x2, y2 = [int(v) for v in bbox]
+                    color = (46, 204, 113) if name != "Unknown" else (60, 76, 231)
+                    cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+                    tag = f"{name} ({sim:.2f})"
+                    (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                    ty = max(th + 8, y1)
+                    cv2.rectangle(annotated, (x1, ty - th - 8), (x1 + tw + 8, ty), color, -1)
+                    cv2.putText(
+                        annotated,
+                        tag,
+                        (x1 + 4, ty - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        (255, 255, 255),
+                        2,
+                    )
+                    meta = self.metadata.get(name, {}) if name != "Unknown" else {}
+                    faces.append(
+                        {
+                            "name": name,
+                            "similarity": round(sim, 4),
+                            "det_score": round(det_score, 4),
+                            "bbox": [x1, y1, x2, y2],
+                            "id_number": meta.get("id_number", ""),
+                            "department": meta.get("department", ""),
+                            "notes": meta.get("notes", ""),
+                        }
+                    )
+                total = len(self.labels)
+        finally:
+            self.exit_inference()
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(output_path), annotated)
@@ -1092,48 +1659,52 @@ class FaceRecognitionEngine:
                 tracked = tracker.update(dets, frame)
                 total_dets += len(tracked)
 
-                with self.lock:
-                    fr_needed = []
-                    resolved = {}
-                    for i, (track_id, bbox, _, lms) in enumerate(tracked):
-                        if not tracker.should_run_fr(track_id, frame_idx):
-                            resolved[i] = tracker.get_cached_identity(track_id)
-                        else:
-                            fr_needed.append((i, track_id, lms))
+                self.enter_inference()
+                try:
+                    with self.lock:
+                        fr_needed = []
+                        resolved = {}
+                        for i, (track_id, bbox, _, lms) in enumerate(tracked):
+                            if not tracker.should_run_fr(track_id, frame_idx):
+                                resolved[i] = tracker.get_cached_identity(track_id)
+                            else:
+                                fr_needed.append((i, track_id, lms))
 
-                    if fr_needed:
-                        batch_feats = self.extract_embeddings_batch(
-                            frame, [item[2] for item in fr_needed]
-                        )
-                        for (i, track_id, _), feat in zip(fr_needed, batch_feats):
-                            raw_name, raw_sim = self.match_embedding(feat, threshold)
-                            resolved[i] = tracker.record_fr_result(
-                                track_id, frame_idx, raw_name, raw_sim
+                        if fr_needed:
+                            batch_feats = self.extract_embeddings_batch(
+                                frame, [item[2] for item in fr_needed]
                             )
+                            for (i, track_id, _), feat in zip(fr_needed, batch_feats):
+                                raw_name, raw_sim = self.match_embedding(feat, threshold)
+                                resolved[i] = tracker.record_fr_result(
+                                    track_id, frame_idx, raw_name, raw_sim
+                                )
 
-                    for i, (track_id, bbox, _, lms) in enumerate(tracked):
-                        name, sim, sticky_held = resolved[i]
-                        if name != "Unknown":
-                            matched_names.add(name)
-                        x1, y1, x2, y2 = [int(v) for v in bbox]
-                        if name != "Unknown":
-                            color = (245, 158, 11) if sticky_held else (46, 204, 113)
-                        else:
-                            color = (60, 76, 231)
-                        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                        tag = f"{name} ({sim:.2f})"
-                        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-                        ty = max(th + 8, y1)
-                        cv2.rectangle(frame, (x1, ty - th - 8), (x1 + tw + 8, ty), color, -1)
-                        cv2.putText(
-                            frame,
-                            tag,
-                            (x1 + 4, ty - 4),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.6,
-                            (255, 255, 255),
-                            2,
-                        )
+                        for i, (track_id, bbox, _, lms) in enumerate(tracked):
+                            name, sim, sticky_held = resolved[i]
+                            if name != "Unknown":
+                                matched_names.add(name)
+                            x1, y1, x2, y2 = [int(v) for v in bbox]
+                            if name != "Unknown":
+                                color = (245, 158, 11) if sticky_held else (46, 204, 113)
+                            else:
+                                color = (60, 76, 231)
+                            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                            tag = f"{name} ({sim:.2f})"
+                            (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+                            ty = max(th + 8, y1)
+                            cv2.rectangle(frame, (x1, ty - th - 8), (x1 + tw + 8, ty), color, -1)
+                            cv2.putText(
+                                frame,
+                                tag,
+                                (x1 + 4, ty - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.6,
+                                (255, 255, 255),
+                                2,
+                            )
+                finally:
+                    self.exit_inference()
 
                 writer.write(frame)
                 if progress_cb and frame_idx % 25 == 0:

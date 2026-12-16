@@ -428,7 +428,8 @@
     .quad-canvas, .quad-stream-img {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
+      object-position: center;
       display: block;
     }
 
@@ -2144,18 +2145,22 @@
 
     .adm-pano-box {
       width: 100%;
-      aspect-ratio: 16 / 9;
-      background: #141824;
+      height: 220px;
+      background: #0B0E17;
       border: 1px solid #E5E8EF;
       border-radius: 1px;
       overflow: hidden;
       margin-bottom: 14px;
       cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
     .adm-pano-box img {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
+      object-position: center;
       display: block;
     }
 
@@ -2592,6 +2597,7 @@
       <button class="nav-link active" data-nav="alarm" onclick="switchTopNav('alarm')">Recognition</button>
       <button class="nav-link" data-nav="search" onclick="switchTopNav('search')">Search</button>
       <button class="nav-link" data-nav="profile" onclick="switchTopNav('profile')">Individual profile</button>
+      <button class="nav-link" data-nav="recognizer" onclick="switchTopNav('recognizer')">Recognizer</button>
     </nav>
 
     <div class="topbar-right">
@@ -3589,6 +3595,29 @@
       </div>
     </div>
 
+    <!-- ==================== VIEW: RECOGNIZER ==================== -->
+    <div id="view-recognizer" class="view-container">
+      <div class="subview-scroll">
+        <div class="subview-header">
+          <h2>Recognizer</h2>
+        </div>
+        <div class="ent-card">
+          <h3>Match threshold for the active model</h3>
+          <label class="ent-label" style="display:flex; justify-content:space-between;">
+            <span>Cosine threshold</span>
+            <strong id="recModelThresholdVal">0.40 (40%)</strong>
+          </label>
+          <input type="range" id="recModelThreshold" value="0.40" min="0.10" max="0.95" step="0.01"
+            style="width:100%; accent-color:#3A66D6; margin-top:6px;"
+            oninput="onRecognizerThresholdInput(this.value)" />
+          <p id="recognizerPhase" style="font-size:13px; color:#3C4460; margin-top:12px;">Loading…</p>
+          <div id="recognizerError" style="color:#D94343; font-size:12px;"></div>
+          <div id="recognizerSkipped"></div>
+        </div>
+        <div id="recognizerCards" class="ent-grid-2"></div>
+      </div>
+    </div>
+
     <!-- ==================== VIEW 6: STATISTICS / SYSTEM HEALTH ==================== -->
     <div id="view-statistics" class="view-container">
       <div class="subview-scroll">
@@ -4292,6 +4321,9 @@
         loadCandidates();
       } else if (navId === "search" || navId === "investigation") {
         showView("search");
+      } else if (navId === "recognizer") {
+        showView("recognizer");
+        loadRecognizer();
       } else if (navId === "statistics" || navId === "home" || navId === "achievements" || navId === "more") {
         showView("statistics");
         loadHealth();
@@ -7398,11 +7430,103 @@
       loadJobs();
     }
 
-    function onStreamThresholdInput(val) {
+    function formatThresholdLabel(num) {
+      return `${num.toFixed(2)} (${Math.round(num * 100)}%)`;
+    }
+
+    function syncThresholdControls(val) {
       const num = parseFloat(val);
-      document.getElementById("streamThresholdVal").textContent = `${num.toFixed(2)} (${Math.round(num * 100)}%)`;
+      if (!Number.isFinite(num)) return;
+      const stream = document.getElementById("streamThreshold");
+      const streamVal = document.getElementById("streamThresholdVal");
+      const rec = document.getElementById("recModelThreshold");
+      const recVal = document.getElementById("recModelThresholdVal");
+      if (stream) stream.value = num.toFixed(2);
+      if (streamVal) streamVal.textContent = formatThresholdLabel(num);
+      if (rec) rec.value = num.toFixed(2);
+      if (recVal) recVal.textContent = formatThresholdLabel(num);
+    }
+
+    function onStreamThresholdInput(val) {
+      syncThresholdControls(val);
       clearTimeout(streamConfigTimer);
       streamConfigTimer = setTimeout(updateStreamConfig, 120);
+    }
+
+    function onRecognizerThresholdInput(val) {
+      syncThresholdControls(val);
+      clearTimeout(streamConfigTimer);
+      streamConfigTimer = setTimeout(updateStreamConfig, 120);
+    }
+
+    let recognizerPollTimer = null;
+
+    async function loadRecognizer() {
+      try {
+        const res = await fetch("/api/recognizer");
+        const d = await res.json();
+        syncThresholdControls(d.threshold);
+        const sw = d.switch || {};
+        const phase = document.getElementById("recognizerPhase");
+        const err = document.getElementById("recognizerError");
+        const skippedEl = document.getElementById("recognizerSkipped");
+        if (phase) {
+          phase.textContent = sw.running
+            ? (sw.phase || "Switching…")
+            : (sw.phase && sw.phase !== "Already active" ? sw.phase : (d.startup_note || `Active model: ${d.label}`));
+        }
+        if (err) err.textContent = sw.error || "";
+        if (skippedEl) {
+          const items = sw.skipped || [];
+          skippedEl.innerHTML = items.length
+            ? `<div style="font-size:12px; color:#7A8299; margin-top:8px;">Dropped while re-embedding</div><ul style="margin:6px 0 0 18px; font-size:12px; color:#3C4460;">${items.map(s => `<li>${esc(s)}</li>`).join("")}</ul>`
+            : "";
+        }
+        const wrap = document.getElementById("recognizerCards");
+        if (wrap) {
+          wrap.innerHTML = (d.models || []).map(m => {
+            const action = m.active
+              ? `<button class="ent-btn ent-btn-sec" disabled>Active</button>`
+              : `<button class="ent-btn" ${sw.running ? "disabled" : ""} onclick="selectRecognizer('${esc(m.id)}')">${m.weights_ready ? "Use this model" : "Download and use"}</button>`;
+            const gallery = m.gallery_ready
+              ? `${esc(m.gallery_file)} · ${m.vectors ?? 0} vectors`
+              : `${esc(m.gallery_file)} · built on first use`;
+            return `<div class="ent-card">
+              <h3>${esc(m.label)}</h3>
+              <p style="font-size:13px; color:#3C4460; margin-bottom:8px;">${esc(m.description)}</p>
+              <div style="font-size:12px; color:#7A8299; margin-bottom:8px;">
+                Weights: ${m.weights_ready ? "on disk" : "downloaded on first use"}<br>
+                Gallery: ${gallery}<br>
+                Saved threshold: ${Number(m.threshold).toFixed(2)}
+              </div>
+              ${m.license ? `<p style="font-size:12px; color:#8A5A00; margin-bottom:10px;">${esc(m.license)}</p>` : ""}
+              ${action}
+            </div>`;
+          }).join("");
+        }
+        if (sw.running) {
+          if (!recognizerPollTimer) recognizerPollTimer = setInterval(loadRecognizer, 1000);
+        } else if (recognizerPollTimer) {
+          clearInterval(recognizerPollTimer);
+          recognizerPollTimer = null;
+        }
+      } catch (_) {}
+    }
+
+    async function selectRecognizer(modelId) {
+      try {
+        const res = await fetch("/api/recognizer/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_id: modelId }),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || "Could not switch recognizer");
+        showToast("Switching recognizer. Live recognition pauses until that model's gallery is ready.");
+        loadRecognizer();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      }
     }
 
     async function updateStreamConfig() {
@@ -7602,6 +7726,7 @@
 
     function refreshAll() {
       loadHealth();
+      loadRecognizer();
       loadFaces();
       loadPoiLibraries();
       loadCandidates();

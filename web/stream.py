@@ -1,4 +1,7 @@
+import gzip
+import hashlib
 import json
+import os
 import queue
 import re
 import shutil
@@ -276,6 +279,138 @@ def resolve_youtube_source(url: str, max_items: int = 100) -> tuple[List[dict], 
     )
 
 
+class RecognitionResultCache:
+    """Stores and loads per-frame face recognition results as compressed JSON files per video.
+
+    Shared across all stream slots. Automatically invalidated when the face database
+    or recognition configuration fingerprint changes.
+    """
+
+    def __init__(self, project_root: Path):
+        self.cache_dir = project_root / "outputs" / "rec_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.enabled = os.getenv("FR_RESULT_CACHE", "true").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        self.lock = threading.Lock()
+
+    def make_video_key(self, item: dict) -> Optional[str]:
+        if not item or item.get("is_live"):
+            return None
+        if item.get("is_youtube"):
+            vid = extract_youtube_video_id(item.get("url", ""))
+            return f"yt_{vid}" if vid else None
+        src = (item.get("direct_url") or item.get("url") or "").strip()
+        if not src:
+            return None
+        low = src.lower()
+        if low.startswith(("rtsp://", "http://", "https://")):
+            return None
+        p = Path(src)
+        try:
+            if p.exists() and p.is_file():
+                st = p.stat()
+                sig = f"{p.resolve()}|{st.st_size}|{int(st.st_mtime)}"
+                return f"file_{hashlib.sha1(sig.encode('utf-8')).hexdigest()[:16]}"
+        except Exception:
+            pass
+        return None
+
+    def _path_for(self, video_key: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", video_key)
+        return self.cache_dir / f"{safe}.json.gz"
+
+    def load(self, video_key: Optional[str], expected_fp: str) -> Optional[Dict[int, List[dict]]]:
+        if not self.enabled or not video_key or not expected_fp:
+            return None
+        dest = self._path_for(video_key)
+        if not dest.exists():
+            return None
+        try:
+            with gzip.open(dest, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("fingerprint") != expected_fp:
+                return None
+            raw_frames = data.get("frames")
+            if not isinstance(raw_frames, dict) or not raw_frames:
+                return None
+            return {int(k): v for k, v in raw_frames.items()}
+        except Exception:
+            return None
+
+    def save(
+        self,
+        video_key: Optional[str],
+        fingerprint: str,
+        frames: Dict[int, List[dict]],
+        meta: Optional[dict] = None,
+    ) -> bool:
+        if not self.enabled or not video_key or not fingerprint or not frames:
+            return False
+        dest = self._path_for(video_key)
+        payload = {
+            "version": 1,
+            "video_key": video_key,
+            "fingerprint": fingerprint,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "frame_count": len(frames),
+            "meta": meta or {},
+            "frames": {str(k): v for k, v in frames.items()},
+        }
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with self.lock:
+                with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=5) as f:
+                    json.dump(payload, f, separators=(",", ":"))
+                os.replace(tmp, dest)
+            return True
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False
+
+    def get_stats(self) -> dict:
+        files = []
+        total_bytes = 0
+        try:
+            for p in sorted(self.cache_dir.glob("*.json.gz")):
+                sz = p.stat().st_size
+                total_bytes += sz
+                files.append({"video_key": p.name[:-8], "size_bytes": sz})
+        except Exception:
+            pass
+        return {
+            "enabled": self.enabled,
+            "cache_dir": str(self.cache_dir),
+            "file_count": len(files),
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / (1024 * 1024), 3),
+            "files": files,
+        }
+
+    def clear(self) -> dict:
+        cleared = 0
+        freed = 0
+        with self.lock:
+            for p in list(self.cache_dir.glob("*.json.gz")):
+                try:
+                    freed += p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    cleared += 1
+                except Exception:
+                    pass
+        return {
+            "status": "cleared",
+            "cleared_files": cleared,
+            "freed_bytes": freed,
+        }
+
+
 class _LatestFrameGrabber:
     """Decoupled reader thread for live streams (RTSP / YouTube Live) to eliminate buffer lag."""
 
@@ -328,21 +463,26 @@ class LiveStreamManager:
         get_library_group_cb=None,
         candidate_clusterer=None,
         yt_cache: Optional[YouTubeVideoCache] = None,
+        rec_cache: Optional[RecognitionResultCache] = None,
     ):
         self.engine = engine
         self.slot_id = slot_id
         self.event_cooldown = float(event_cooldown)
         self.on_event_cb = on_event_cb
         self.on_finish_cb = on_finish_cb
+        self.on_playback_end_cb = None
+        self.on_track_resolved_cb = None
         self.get_library_group_cb = get_library_group_cb
         self.candidate_clusterer = candidate_clusterer
         self.yt_cache = yt_cache
+        self.rec_cache = rec_cache
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.skip_event = threading.Event()
         self.skip_delta = 0
         self._manual_stop = False
         self._run_id = 0
+        self._track_first_name: Dict[int, tuple] = {}
         self.thread: Optional[threading.Thread] = None
         self.ai_thread: Optional[threading.Thread] = None
         self.io_thread: Optional[threading.Thread] = None
@@ -383,6 +523,39 @@ class LiveStreamManager:
         self._last_event_time: Dict[str, float] = {}
         self._last_capture_time: Dict[str, float] = {}
         self._track_embeddings: Dict[int, object] = {}
+        self._track_crop_buffers: Dict[int, dict] = {}
+        try:
+            self.fr_batch_size = max(1, min(32, int(os.getenv("FR_BATCH_SIZE", "6"))))
+        except ValueError:
+            self.fr_batch_size = 6
+        try:
+            self.fr_batch_max_wait_frames = max(
+                2, min(120, int(os.getenv("FR_BATCH_MAX_WAIT_FRAMES", "15")))
+            )
+        except ValueError:
+            self.fr_batch_max_wait_frames = 15
+        try:
+            self.fr_max_yaw_deg = max(0.0, min(90.0, float(os.getenv("FR_MAX_YAW_DEG", "75"))))
+        except ValueError:
+            self.fr_max_yaw_deg = 75.0
+        try:
+            self.fr_max_pitch_deg = max(0.0, min(90.0, float(os.getenv("FR_MAX_PITCH_DEG", "55"))))
+        except ValueError:
+            self.fr_max_pitch_deg = 55.0
+        try:
+            self.fr_max_roll_deg = max(0.0, min(90.0, float(os.getenv("FR_MAX_ROLL_DEG", "60"))))
+        except ValueError:
+            self.fr_max_roll_deg = 60.0
+        try:
+            self.fr_det_conf = max(0.05, min(0.95, float(os.getenv("FR_DET_CONF", "0.20"))))
+        except ValueError:
+            self.fr_det_conf = 0.20
+        try:
+            self.fr_reverify_skip_frames = max(
+                0, min(600, int(os.getenv("FR_REVERIFY_SKIP_FRAMES", "15")))
+            )
+        except ValueError:
+            self.fr_reverify_skip_frames = 15
         self._tracker: Optional[FaceTracker] = None
         self.captures_dir = Path(__file__).resolve().parent.parent / "outputs" / "captures"
         self.captures_dir.mkdir(parents=True, exist_ok=True)
@@ -393,9 +566,20 @@ class LiveStreamManager:
         self._ai_wake = threading.Event()
         self._ai_pending_frame = None
         self._ai_pending_seq = 0
+        self._ai_pending_vframe_idx = -1
+        self._ai_pending_video_key: Optional[str] = None
+        self._ai_pending_cache_fp: str = ""
         self._overlay_faces: List[dict] = []
         self._overlay_ts = 0.0
         self._io_queue: queue.Queue = queue.Queue(maxsize=32)
+
+        # Per-video recognition result cache state
+        self.cache_hit = False
+        self.cached_frames_count = 0
+        self._rec_lock = threading.Lock()
+        self._active_video_key: Optional[str] = None
+        self._active_cache_fp: str = ""
+        self._recording_frames: Dict[int, List[dict]] = {}
 
     def start(
         self,
@@ -450,16 +634,30 @@ class LiveStreamManager:
             self.recent_events.clear()
             self._last_event_time.clear()
             self._track_embeddings.clear()
+            self._track_crop_buffers.clear()
+            self._track_first_name.clear()
             self._overlay_faces = []
             self._overlay_ts = 0.0
             self._tracker = FaceTracker(
                 tracker_type=self.tracker_type,
                 sticky_identity=self.sticky_identity,
+                confirm_hits=1 if self.fr_batch_size > 1 else 2,
+                reverify_interval=self.fr_reverify_skip_frames,
             )
 
         with self._ai_lock:
             self._ai_pending_frame = None
             self._ai_pending_seq = 0
+            self._ai_pending_vframe_idx = -1
+            self._ai_pending_video_key = None
+            self._ai_pending_cache_fp = ""
+        with self._rec_lock:
+            self._active_video_key = None
+            self._active_cache_fp = ""
+            self._recording_frames.clear()
+        with self.lock:
+            self.cache_hit = False
+            self.cached_frames_count = 0
         self._ai_wake.clear()
         while not self._io_queue.empty():
             try:
@@ -488,6 +686,7 @@ class LiveStreamManager:
             self.running = False
             self.current_faces = []
             self._overlay_faces = []
+            self._track_crop_buffers.clear()
 
     def skip(self, delta: int = 1) -> dict:
         with self.lock:
@@ -564,14 +763,26 @@ class LiveStreamManager:
     def on_face_enrolled(self):
         """Reset Unknown backoffs so unrecognized faces in frame get re-checked immediately."""
         with self.lock:
+            self._track_crop_buffers.clear()
             if self._tracker is not None:
                 self._tracker.invalidate_unknowns()
 
     def on_faces_changed(self):
         """Clear all track locks when a person is deleted or the database is cleared."""
         with self.lock:
+            self._track_crop_buffers.clear()
+            self._track_first_name.clear()
             if self._tracker is not None:
                 self._tracker.invalidate_all_identities()
+
+    def _remember_first_name(self, track_id: int, name: str, sim: float):
+        """Keep the first enrolled name for this track until the playback ends."""
+        with self.lock:
+            first = self._track_first_name.get(track_id)
+            if first is None:
+                self._track_first_name[track_id] = (name, float(sim))
+                return name, float(sim)
+            return first
 
     def on_person_renamed(self, old_name: str, new_name: str):
         """Sync renamed person across live overlays, active tracker, events, captures, and alarms."""
@@ -590,6 +801,7 @@ class LiveStreamManager:
                 self._last_event_time[new_name] = self._last_event_time.pop(old_name)
             if old_name in self._last_capture_time:
                 self._last_capture_time[new_name] = self._last_capture_time.pop(old_name)
+            self._track_crop_buffers.clear()
             if self._tracker is not None:
                 self._tracker.invalidate_all_identities()
 
@@ -617,9 +829,12 @@ class LiveStreamManager:
                 if new_t != self.tracker_type:
                     self.tracker_type = new_t
                     if self.running:
+                        self._track_crop_buffers.clear()
                         self._tracker = FaceTracker(
                             tracker_type=self.tracker_type,
                             sticky_identity=self.sticky_identity,
+                            confirm_hits=1 if self.fr_batch_size > 1 else 2,
+                            reverify_interval=self.fr_reverify_skip_frames,
                         )
             return {
                 "threshold": self.threshold,
@@ -739,6 +954,298 @@ class LiveStreamManager:
             return None, title, is_live, f"Unable to open stream/video: {title}"
         return cap, title, is_live, ""
 
+    def _build_cache_fingerprint(self) -> str:
+        db_fp = self.engine.get_db_fingerprint()
+        with self.lock:
+            cfg = (
+                f"{db_fp}|t={self.threshold:.2f}|b={self.fr_batch_size}"
+                f"|w={self.fr_batch_max_wait_frames}|y={self.fr_max_yaw_deg:.1f}"
+                f"|p={self.fr_max_pitch_deg:.1f}|r={self.fr_max_roll_deg:.1f}"
+                f"|dc={self.fr_det_conf:.2f}|rv={self.fr_reverify_skip_frames}"
+            )
+        return hashlib.sha1(cfg.encode("utf-8")).hexdigest()[:20]
+
+    # A track that never earned a name can still be assigned when a crop
+    # clears this score. The live match threshold stays where the user set it.
+    _UNNAMED_TRACK_THRESHOLD = 0.19
+
+    def _name_cached_tracks(self, frames: Dict[int, List[dict]], cap) -> bool:
+        """Fill unknown frames from a name this track already earned, then match the rest at 0.20.
+
+        Returns True when any stored label changed. Does not add crops to the gallery.
+        """
+        earned = self._earned_track_names(frames)
+        changed = self._paint_track_name(frames, earned)
+        unnamed = []
+        seen = set()
+        for fi in sorted(frames):
+            for ent in frames[fi]:
+                tid = ent.get("t")
+                if tid is None or tid in earned or tid in seen:
+                    continue
+                if ent.get("buf"):
+                    continue
+                seen.add(tid)
+                unnamed.append(tid)
+        if not unnamed or cap is None:
+            return changed
+        samples: Dict[int, List[tuple]] = {tid: [] for tid in unnamed}
+        for fi, items in frames.items():
+            for ent in items:
+                tid = ent.get("t")
+                if tid not in samples:
+                    continue
+                box = ent.get("b") or [0, 0, 0, 0]
+                if len(box) < 4 or int(box[2]) - int(box[0]) < 8:
+                    continue
+                samples[tid].append((float(ent.get("d") or 0.0), int(fi), box))
+        assigned = {}
+        for tid, picks in samples.items():
+            picks.sort(key=lambda row: row[0], reverse=True)
+            best_name, best_sim = "Unknown", 0.0
+            for _det, fi, box in picks[:6]:
+                frame = self._read_scaled_frame(cap, fi)
+                if frame is None:
+                    continue
+                name, sim = self._match_playback_crop(frame, box)
+                if name and name != "Unknown" and sim > best_sim:
+                    best_name, best_sim = name, sim
+            if best_name != "Unknown" and best_sim >= self._UNNAMED_TRACK_THRESHOLD:
+                assigned[tid] = (best_name, best_sim)
+        if assigned:
+            changed = self._paint_track_name(frames, assigned) or changed
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        except Exception:
+            pass
+        return changed
+
+    @staticmethod
+    def _earned_track_names(frames: Dict[int, List[dict]]) -> Dict[int, tuple]:
+        """First enrolled name on each track, in frame order."""
+        earned: Dict[int, tuple] = {}
+        for fi in sorted(frames):
+            for ent in frames[fi]:
+                if ent.get("buf"):
+                    continue
+                name = ent.get("n") or ""
+                if not name or name == "Unknown":
+                    continue
+                tid = ent.get("t")
+                if tid is None or tid in earned:
+                    continue
+                earned[tid] = (name, float(ent.get("s") or 0.0))
+        return earned
+
+    @staticmethod
+    def _paint_track_name(frames: Dict[int, List[dict]], names: Dict[int, tuple]) -> bool:
+        """Write a track's name onto its unknown and still-scanning frames."""
+        changed = False
+        if not names:
+            return False
+        for items in frames.values():
+            for ent in items:
+                tid = ent.get("t")
+                if tid not in names:
+                    continue
+                name = ent.get("n") or ""
+                if ent.get("buf") or not name or name == "Unknown":
+                    earned_name, earned_sim = names[tid]
+                    ent["n"] = earned_name
+                    ent["s"] = round(float(earned_sim), 4)
+                    ent["buf"] = False
+                    ent["h"] = True
+                    changed = True
+        return changed
+
+    @staticmethod
+    def _read_scaled_frame(cap, frame_idx: int):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        height, width = frame.shape[:2]
+        if max(height, width) > 960:
+            scale = 960.0 / max(height, width)
+            frame = cv2.resize(
+                frame,
+                (max(1, int(width * scale)), max(1, int(height * scale))),
+            )
+        return frame
+
+    def _match_playback_crop(self, frame, bbox) -> tuple:
+        dets = self.engine.detect_faces(frame, conf_thresh=0.20)
+        landmarks = None
+        best_iou = 0.0
+        for box, _score, lms in dets:
+            overlap = self._box_iou(box, bbox)
+            if overlap > best_iou:
+                best_iou = overlap
+                landmarks = lms
+        if landmarks is None or best_iou < 0.10:
+            return "Unknown", 0.0
+        feat = self.engine.extract_embedding(frame, landmarks)
+        return self.engine.match_embedding(feat, self._UNNAMED_TRACK_THRESHOLD)
+
+    def _hydrate_cached_frame(
+        self, cached_items: List[dict], time_str: str
+    ) -> tuple[List[dict], List[dict]]:
+        """Convert compact cached frame entries into full face dicts and overlay dicts."""
+        faces_now = []
+        overlays_now = []
+        with self.engine.lock:
+            for c in cached_items:
+                name = c.get("n", "")
+                sim = float(c.get("s", 0.0))
+                det_score = float(c.get("d", 0.0))
+                bbox = c.get("b", [0, 0, 0, 0])
+                track_id = c.get("t")
+                sticky_held = bool(c.get("h", False))
+                is_buffering = bool(c.get("buf", False))
+                buf_tick = int(c.get("bt", 0))
+                yaw_deg = float(c.get("y", 0.0))
+                pitch_deg = float(c.get("p", 0.0))
+                roll_deg = float(c.get("r", 0.0))
+                pose_ok = bool(c.get("po", True))
+
+                is_known = (not is_buffering) and (name != "Unknown") and bool(name)
+                meta = self.engine.metadata.get(name, {}) if is_known else {}
+                thumb_url = self.engine.get_primary_thumb_url(name) if is_known else None
+                poi_info = (
+                    self.engine._person_poi_info_locked(name)
+                    if is_known
+                    else {"is_poi": False, "priority": None, "poi_libraries": []}
+                )
+                enrolled_raw = meta.get("enrolled_at", "")
+                surv_time = enrolled_raw[:19].replace("T", " ") if enrolled_raw else time_str
+
+                faces_now.append(
+                    {
+                        "track_id": track_id,
+                        "name": name,
+                        "raw_name": name,
+                        "sticky_held": sticky_held,
+                        "fr_skipped": True,
+                        "buffering": is_buffering,
+                        "buffer_tick": buf_tick,
+                        "yaw": yaw_deg,
+                        "pitch": pitch_deg,
+                        "roll": roll_deg,
+                        "pose_ok": pose_ok,
+                        "similarity": round(sim, 4),
+                        "raw_similarity": round(sim, 4),
+                        "det_score": round(det_score, 4),
+                        "bbox": bbox,
+                        "id_number": meta.get("id_number", ""),
+                        "department": meta.get("department", ""),
+                        "notes": meta.get("notes", ""),
+                        "thumb_url": thumb_url,
+                        "surv_time": surv_time,
+                        "is_poi": poi_info["is_poi"],
+                        "poi_priority": poi_info["priority"],
+                        "poi_libraries": poi_info["poi_libraries"],
+                    }
+                )
+                overlays_now.append(
+                    {
+                        "bbox": bbox,
+                        "name": name,
+                        "similarity": sim,
+                        "sticky_held": sticky_held,
+                        "buffering": is_buffering,
+                        "buffer_tick": buf_tick,
+                        "track_id": track_id,
+                        "is_poi": poi_info["is_poi"],
+                        "poi_priority": poi_info["priority"],
+                    }
+                )
+        return faces_now, overlays_now
+
+    @staticmethod
+    def _box_iou(a, b) -> float:
+        ax1, ay1, ax2, ay2 = [float(v) for v in a]
+        bx1, by1, bx2, by2 = [float(v) for v in b]
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        area = max(1.0, (ax2 - ax1) * (ay2 - ay1)) + max(1.0, (bx2 - bx1) * (by2 - by1)) - inter
+        return inter / area if area > 0 else 0.0
+
+    @staticmethod
+    def _overlay_named(ov: dict) -> bool:
+        if ov.get("buffering"):
+            return False
+        name = ov.get("name") or ""
+        return bool(name) and name != "Unknown"
+
+    def _smooth_named_overlays(self, held: List[dict], overlays: List[dict]) -> List[dict]:
+        """Keep a face's last real name while a later frame is still scanning or Unknown.
+
+        Matching is by track id, then by box overlap, so a new shot does not inherit
+        names from boxes that no longer sit on the same face.
+        """
+        if not overlays or not held:
+            return overlays
+        used = set()
+        smoothed = []
+        for ov in overlays:
+            if self._overlay_named(ov):
+                smoothed.append(ov)
+                continue
+            match_i = None
+            tid = ov.get("track_id")
+            if tid is not None:
+                for j, prev in enumerate(held):
+                    if j in used or not self._overlay_named(prev):
+                        continue
+                    if prev.get("track_id") == tid:
+                        match_i = j
+                        break
+            if match_i is None:
+                best = 0.30
+                bb = ov.get("bbox") or [0, 0, 0, 0]
+                for j, prev in enumerate(held):
+                    if j in used or not self._overlay_named(prev):
+                        continue
+                    score = self._box_iou(bb, prev.get("bbox") or [0, 0, 0, 0])
+                    if score > best:
+                        best = score
+                        match_i = j
+            if match_i is None:
+                smoothed.append(ov)
+                continue
+            used.add(match_i)
+            src = held[match_i]
+            kept = dict(ov)
+            kept["name"] = src.get("name")
+            kept["similarity"] = src.get("similarity", 0.0)
+            kept["sticky_held"] = True
+            kept["buffering"] = False
+            kept["is_poi"] = src.get("is_poi", False)
+            kept["poi_priority"] = src.get("poi_priority")
+            smoothed.append(kept)
+        return smoothed
+
+    @staticmethod
+    def _copy_overlay_names(faces: List[dict], overlays: List[dict]) -> None:
+        if not faces or not overlays:
+            return
+        by_tid = {}
+        for ov in overlays:
+            tid = ov.get("track_id")
+            if tid is not None and LiveStreamManager._overlay_named(ov):
+                by_tid[tid] = ov
+        if not by_tid:
+            return
+        for face in faces:
+            ov = by_tid.get(face.get("track_id"))
+            if ov is None:
+                continue
+            face["name"] = ov.get("name")
+            face["buffering"] = False
+            face["sticky_held"] = True
+            face["similarity"] = ov.get("similarity", face.get("similarity"))
+
     def _worker(self):
         fps_window_start = time.time()
         fps_window_frames = 0
@@ -795,6 +1302,60 @@ class LiveStreamManager:
                 grabber = _LatestFrameGrabber(cap, self.stop_event) if is_live else None
                 last_grab_seq = -1
 
+                # Check per-video recognition result cache (VODs / local files only)
+                video_key = (
+                    None
+                    if is_live or self.rec_cache is None
+                    else self.rec_cache.make_video_key(item)
+                )
+                cache_fp = self._build_cache_fingerprint() if video_key else ""
+                loaded_cache = (
+                    self.rec_cache.load(video_key, cache_fp)
+                    if (video_key and self.rec_cache is not None)
+                    else None
+                )
+                with self._rec_lock:
+                    self._active_video_key = None if loaded_cache is not None else video_key
+                    self._active_cache_fp = "" if loaded_cache is not None else cache_fp
+                    self._recording_frames.clear()
+                with self.lock:
+                    self.cache_hit = loaded_cache is not None
+                    self.cached_frames_count = len(loaded_cache) if loaded_cache is not None else 0
+                    self._overlay_faces = []
+                    self._overlay_ts = 0.0
+
+                video_frame_idx = 0
+                max_cached_fidx = max(loaded_cache.keys()) if loaded_cache else -1
+                cache_extended = False
+                last_cached_overlays: List[dict] = []
+                last_cached_fidx = -999
+                # Last overlays that actually carried a name. Used to stop a face
+                # from flashing between a label and a blank scan box.
+                named_hold: List[dict] = []
+                hold_gap = 0
+                cam_title_clean = (item_title or self.source_label or f"CAM-{self.slot_id + 1}").strip()
+                if cam_title_clean.startswith("YouTube: "):
+                    cam_title_clean = cam_title_clean[len("YouTube: "):].strip()
+
+                if loaded_cache is not None and not is_live:
+                    try:
+                        if self._name_cached_tracks(loaded_cache, cap):
+                            self.rec_cache.save(
+                                video_key,
+                                cache_fp,
+                                loaded_cache,
+                                meta={
+                                    "title": item_title,
+                                    "total_video_frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0),
+                                },
+                            )
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    except Exception:
+                        try:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        except Exception:
+                            pass
+
                 try:
                     while not self.stop_event.is_set() and not self.skip_event.is_set():
                         loop_start = time.perf_counter()
@@ -822,22 +1383,126 @@ class LiveStreamManager:
                             break
 
                         h, w = frame.shape[:2]
-                        if w > 960:
-                            scale = 960.0 / w
-                            frame = cv2.resize(frame, (960, int(h * scale)))
+                        max_dim = max(w, h)
+                        if max_dim > 960:
+                            scale = 960.0 / max_dim
+                            frame = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))))
 
-                        # Publish clean frame to async AI 1-slot mailbox (never blocks video)
-                        with self._ai_lock:
-                            self._ai_pending_frame = frame
-                            self._ai_pending_seq += 1
-                        self._ai_wake.set()
+                        cur_vframe_idx = video_frame_idx
+                        video_frame_idx += 1
 
-                        # Overlay latest fresh AI bounding boxes (auto-expires after 0.35s)
-                        with self.lock:
-                            if self._overlay_faces and (time.time() - self._overlay_ts) <= 0.35:
-                                overlays = list(self._overlay_faces)
+                        # Periodically check if DB/config fingerprint changed during cached replay
+                        if loaded_cache is not None and (cur_vframe_idx % 30 == 0):
+                            new_fp = self._build_cache_fingerprint()
+                            if new_fp != cache_fp:
+                                loaded_cache = None
+                                cache_fp = new_fp
+                                with self._rec_lock:
+                                    self._active_video_key = video_key
+                                    self._active_cache_fp = cache_fp
+                                    self._recording_frames.clear()
+                                with self.lock:
+                                    self.cache_hit = False
+                                    self.cached_frames_count = 0
+
+                        # If playback moves past a partially-cached prefix, seamlessly switch to live AI and extend cache
+                        if loaded_cache is not None and cur_vframe_idx > max_cached_fidx + 4:
+                            with self._rec_lock:
+                                self._active_video_key = video_key
+                                self._active_cache_fp = cache_fp
+                                self._recording_frames = dict(loaded_cache)
+                            loaded_cache = None
+                            cache_extended = True
+                            with self.lock:
+                                self.cache_hit = False
+
+                        if loaded_cache is not None:
+                            cached_items = loaded_cache.get(cur_vframe_idx)
+                            if cached_items is not None:
+                                now_ts = time.time()
+                                now_iso = datetime.now(timezone.utc).isoformat()
+                                time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                faces_now, overlays = self._hydrate_cached_frame(cached_items, time_str)
+                                last_cached_overlays = overlays
+                                last_cached_fidx = cur_vframe_idx
+
+                                to_enqueue = []
+                                with self.lock:
+                                    self.total_detections += len(faces_now)
+                                    self.current_faces = faces_now
+                                    self._overlay_faces = overlays
+                                    self._overlay_ts = now_ts
+                                    for f in faces_now:
+                                        if f.get("buffering"):
+                                            continue
+                                        key = f"{f['track_id']}:{f['name']}"
+                                        if now_ts - self._last_event_time.get(key, 0.0) >= self.event_cooldown:
+                                            self._last_event_time[key] = now_ts
+                                            to_enqueue.append(
+                                                (
+                                                    frame.copy(),
+                                                    f,
+                                                    None,
+                                                    cam_title_clean,
+                                                    now_iso,
+                                                    time_str,
+                                                    self.frames_processed,
+                                                )
+                                            )
+                                for job in to_enqueue:
+                                    if self._io_queue.full():
+                                        try:
+                                            self._io_queue.get_nowait()
+                                        except Exception:
+                                            pass
+                                    try:
+                                        self._io_queue.put_nowait(job)
+                                    except Exception:
+                                        pass
+                            elif (cur_vframe_idx - last_cached_fidx) <= 4:
+                                overlays = list(last_cached_overlays)
                             else:
                                 overlays = []
+                                named_hold = []
+                                hold_gap = 0
+                                with self.lock:
+                                    self.current_faces = []
+                        else:
+                            # Publish clean frame to async AI 1-slot mailbox (never blocks video)
+                            with self._ai_lock:
+                                self._ai_pending_frame = frame
+                                self._ai_pending_vframe_idx = cur_vframe_idx
+                                self._ai_pending_video_key = video_key
+                                self._ai_pending_cache_fp = cache_fp
+                                self._ai_pending_seq += 1
+                            self._ai_wake.set()
+
+                            # Live cameras drop stale boxes quickly. File playback holds
+                            # the last boxes longer so a slow recognizer does not blink.
+                            overlay_ttl = 0.35 if is_live else 1.5
+                            with self.lock:
+                                if self._overlay_faces and (time.time() - self._overlay_ts) <= overlay_ttl:
+                                    overlays = list(self._overlay_faces)
+                                else:
+                                    overlays = []
+                                    named_hold = []
+                                    hold_gap = 0
+
+                        if overlays:
+                            overlays = self._smooth_named_overlays(named_hold, overlays)
+                            named_now = [o for o in overlays if self._overlay_named(o)]
+                            named_hold = named_now
+                            hold_gap = 0
+                            if loaded_cache is not None:
+                                last_cached_overlays = overlays
+                            with self.lock:
+                                self._copy_overlay_names(self.current_faces, overlays)
+                        elif named_hold and hold_gap < 3 and not is_live:
+                            overlays = [dict(o) for o in named_hold]
+                            hold_gap += 1
+                        else:
+                            named_hold = []
+                            hold_gap = 0
 
                         disp_frame = frame.copy() if overlays else frame
                         if overlays:
@@ -872,10 +1537,32 @@ class LiveStreamManager:
                                 time.sleep(rem)
 
                 finally:
+                    snap_frames = {}
+                    snap_fp = ""
+                    if (loaded_cache is None or cache_extended) and video_key and self.rec_cache is not None:
+                        with self._rec_lock:
+                            snap_frames = dict(self._recording_frames) if self._active_video_key == video_key else {}
+                            snap_fp = self._active_cache_fp
+                            self._active_video_key = None
+                            self._active_cache_fp = ""
+                            self._recording_frames.clear()
+                        if len(snap_frames) >= 5 and snap_fp and grabber is None:
+                            try:
+                                self._name_cached_tracks(snap_frames, cap)
+                            except Exception:
+                                pass
                     if grabber is not None:
                         grabber.close()
                     else:
                         cap.release()
+                    # Persist recorded per-frame results if this was a cache miss (or extended partial cache) on a VOD
+                    if len(snap_frames) >= 5 and snap_fp and self.rec_cache is not None:
+                        self.rec_cache.save(
+                            video_key,
+                            snap_fp,
+                            snap_frames,
+                            meta={"title": item_title, "total_video_frames": video_frame_idx},
+                        )
 
                 if self.stop_event.is_set():
                     break
@@ -905,6 +1592,11 @@ class LiveStreamManager:
                 is_current_run = (self._run_id == my_run_id)
                 err_msg = self.error
                 frames_done = self.frames_processed
+            if is_current_run and self.on_playback_end_cb is not None:
+                try:
+                    self.on_playback_end_cb(self.slot_id)
+                except Exception:
+                    pass
             if not was_manual and is_current_run and self.on_finish_cb is not None:
                 if finish_reason == "eof" and frames_done == 0:
                     finish_reason = "error"
@@ -986,10 +1678,14 @@ class LiveStreamManager:
             name = ov["name"]
             sim = ov["similarity"]
             sticky_held = ov["sticky_held"]
+            is_buffering = bool(ov.get("buffering"))
+            is_scanning = is_buffering or (not name) or (name == "Unknown")
             is_poi = bool(ov.get("is_poi"))
             poi_prio = ov.get("poi_priority")
 
-            if is_poi and poi_prio in (1, 2, 3, 4, 5):
+            if is_scanning:
+                color = (219, 156, 45)   # Neutral scanning blue (#2D9CDB)
+            elif is_poi and poi_prio in (1, 2, 3, 4, 5):
                 poi_bgr = {
                     1: (38, 38, 220),    # P1 Critical - Crimson Red
                     2: (22, 115, 249),   # P2 High - Vivid Orange
@@ -998,10 +1694,8 @@ class LiveStreamManager:
                     5: (212, 182, 6),    # P5 Info - Cyan
                 }
                 color = poi_bgr[poi_prio]
-            elif name != "Unknown":
-                color = (245, 158, 11) if sticky_held else (46, 204, 113)
             else:
-                color = (60, 76, 231)
+                color = (245, 158, 11) if sticky_held else (46, 204, 113)
 
             if bbox_style == "solid":
                 thick = max(1, min(8, int(bbox_thickness)))
@@ -1042,6 +1736,8 @@ class LiveStreamManager:
                 self._draw_dashed_line(frame, (x2, y2), (x1, y2), color, 2)
                 self._draw_dashed_line(frame, (x1, y2), (x1, y1), color, 2)
 
+            if is_scanning:
+                continue
             disp_name = (name[:1].upper() if name else "?") if name_mode == "initial" else name
             poi_prefix = f"[POI P{poi_prio}] " if (is_poi and poi_prio) else ""
             tag = f"{poi_prefix}{disp_name} ({sim:.2f})" if show_conf else f"{poi_prefix}{disp_name}"
@@ -1070,6 +1766,25 @@ class LiveStreamManager:
                 cv2.LINE_AA,
             )
 
+    @staticmethod
+    def _resolved_while_waiting(tracker, track_id, ticks: int):
+        """Keep a known name on screen while more crops are still being collected."""
+        name, sim, sticky = ("", 0.0, False)
+        if tracker is not None and track_id is not None:
+            name, sim, sticky = tracker.peek_identity(track_id)
+        if name:
+            return (name, sim, sticky, name, sim, True, False, 0)
+        return ("", 0.0, False, "", 0.0, True, True, ticks)
+
+    def _is_pose_acceptable(self, yaw: float, pitch: float, roll: float) -> bool:
+        if self.fr_max_yaw_deg > 0 and abs(yaw) > self.fr_max_yaw_deg:
+            return False
+        if self.fr_max_pitch_deg > 0 and abs(pitch) > self.fr_max_pitch_deg:
+            return False
+        if self.fr_max_roll_deg > 0 and abs(roll) > self.fr_max_roll_deg:
+            return False
+        return True
+
     def _ai_worker(self):
         """Asynchronous AI detection + tracking + recognition loop; never blocks video playback."""
         last_seq = 0
@@ -1086,15 +1801,20 @@ class LiveStreamManager:
                 if self._ai_pending_seq == last_seq or self._ai_pending_frame is None:
                     continue
                 frame = self._ai_pending_frame.copy()
+                pending_vframe_idx = self._ai_pending_vframe_idx
+                pending_video_key = self._ai_pending_video_key
+                pending_cache_fp = self._ai_pending_cache_fp
                 last_seq = self._ai_pending_seq
 
+            self.engine.enter_inference()
             try:
                 with self.engine.lock:
-                    dets = self.engine.detect_faces(frame, conf_thresh=0.30)
+                    dets = self.engine.detect_faces(frame, conf_thresh=self.fr_det_conf)
 
                 with self.lock:
                     tracker = self._tracker
                     cur_thresh = self.threshold
+                    run_id = self._run_id
                     cam_title = (self.current_item_title or self.source_label or f"CAM-{self.slot_id + 1}").strip()
                 if cam_title.startswith("YouTube: "):
                     cam_title = cam_title[len("YouTube: "):].strip()
@@ -1113,32 +1833,105 @@ class LiveStreamManager:
 
                 with self.engine.lock:
                     cur_ai_idx = self.ai_frames_processed + 1
-                    fr_needed = []
+                    rgb_frame = None
+                    batch_jobs = []
                     resolved_map = {}
                     frame_feats = {}
+                    pose_map = {}
 
                     for i, (track_id, bbox, det_score, lms) in enumerate(tracked):
+                        yaw, pitch, roll = self.engine.estimate_head_pose(lms)
+                        pose_ok = self._is_pose_acceptable(yaw, pitch, roll)
+                        pose_map[i] = (yaw, pitch, roll, pose_ok)
+
                         if tracker is not None and not tracker.should_run_fr(
                             track_id, cur_ai_idx
                         ):
                             name, sim, sticky_held = tracker.get_cached_identity(track_id)
-                            resolved_map[i] = (name, sim, sticky_held, name, sim, True)
+                            resolved_map[i] = (name, sim, sticky_held, name, sim, True, False, 0)
                             if track_id is not None and track_id in self._track_embeddings:
                                 frame_feats[i] = self._track_embeddings[track_id]
                         else:
-                            fr_needed.append((i, track_id, lms))
+                            is_locked_reverify = (
+                                tracker is not None and tracker.is_locked(track_id)
+                            )
+                            if is_locked_reverify:
+                                # Already recognized: fast single-frame re-check when pose is valid;
+                                # keep cached label smoothly without flicker if pose is out of range.
+                                if pose_ok:
+                                    if rgb_frame is None:
+                                        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                    aligned = self.engine.align_face_rgb(rgb_frame, lms)
+                                    batch_jobs.append((i, track_id, [aligned]))
+                                else:
+                                    name, sim, sticky_held = tracker.get_cached_identity(track_id)
+                                    resolved_map[i] = (name, sim, sticky_held, name, sim, True, False, 0)
+                                    if track_id is not None and track_id in self._track_embeddings:
+                                        frame_feats[i] = self._track_embeddings[track_id]
+                            elif track_id is not None and self.fr_batch_size > 1:
+                                buf = self._track_crop_buffers.get(track_id)
+                                if buf is None:
+                                    buf = {
+                                        "crops": [],
+                                        "first_valid_frame": None,
+                                        "last_frame": cur_ai_idx,
+                                        "ticks": 0,
+                                    }
+                                    self._track_crop_buffers[track_id] = buf
+                                buf["last_frame"] = cur_ai_idx
+                                buf["ticks"] += 1
+                                if pose_ok:
+                                    if rgb_frame is None:
+                                        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                    aligned = self.engine.align_face_rgb(rgb_frame, lms)
+                                    buf["crops"].append(aligned)
+                                    if buf["first_valid_frame"] is None:
+                                        buf["first_valid_frame"] = cur_ai_idx
 
-                    if fr_needed:
-                        batch_feats = self.engine.extract_embeddings_batch(
-                            frame, [item[2] for item in fr_needed]
-                        )
-                        for (i, track_id, _), feat in zip(fr_needed, batch_feats):
-                            frame_feats[i] = feat
+                                ready_full = len(buf["crops"]) >= self.fr_batch_size
+                                ready_timeout = (
+                                    len(buf["crops"]) >= 1
+                                    and buf["first_valid_frame"] is not None
+                                    and (cur_ai_idx - buf["first_valid_frame"]) >= self.fr_batch_max_wait_frames
+                                )
+                                if ready_full or ready_timeout:
+                                    crops_to_run = buf["crops"]
+                                    del self._track_crop_buffers[track_id]
+                                    batch_jobs.append((i, track_id, crops_to_run))
+                                else:
+                                    resolved_map[i] = self._resolved_while_waiting(
+                                        tracker, track_id, buf["ticks"]
+                                    )
+                            else:
+                                if pose_ok:
+                                    if rgb_frame is None:
+                                        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                    aligned = self.engine.align_face_rgb(rgb_frame, lms)
+                                    batch_jobs.append((i, track_id, [aligned]))
+                                else:
+                                    resolved_map[i] = self._resolved_while_waiting(
+                                        tracker, track_id, cur_ai_idx
+                                    )
+
+                    if batch_jobs:
+                        all_aligned = []
+                        job_slices = []
+                        for i, track_id, crops in batch_jobs:
+                            start_idx = len(all_aligned)
+                            all_aligned.extend(crops)
+                            job_slices.append((i, track_id, start_idx, len(all_aligned)))
+
+                        all_feats = self.engine.extract_embeddings_from_aligned(all_aligned)
+                        for i, track_id, start_idx, end_idx in job_slices:
+                            track_feats = all_feats[start_idx:end_idx]
+                            raw_name, raw_sim, rep_feat = self.engine.match_embedding_batch(
+                                track_feats, cur_thresh
+                            )
+                            frame_feats[i] = rep_feat
                             if track_id is not None:
-                                self._track_embeddings[track_id] = feat
+                                self._track_embeddings[track_id] = rep_feat
                                 if len(self._track_embeddings) > 300:
                                     self._track_embeddings.pop(next(iter(self._track_embeddings)))
-                            raw_name, raw_sim = self.engine.match_embedding(feat, cur_thresh)
                             if tracker is not None:
                                 name, sim, sticky_held = tracker.record_fr_result(
                                     track_id, cur_ai_idx, raw_name, raw_sim
@@ -1152,7 +1945,19 @@ class LiveStreamManager:
                                 raw_name,
                                 raw_sim,
                                 False,
+                                False,
+                                0,
                             )
+
+                    # Prune stale crop buffers for tracks that left the frame before reaching batch size
+                    if self._track_crop_buffers:
+                        stale_tids = [
+                            tid
+                            for tid, entry in self._track_crop_buffers.items()
+                            if (cur_ai_idx - entry["last_frame"]) > 60
+                        ]
+                        for tid in stale_tids:
+                            self._track_crop_buffers.pop(tid, None)
 
                     for i, (track_id, bbox, det_score, lms) in enumerate(tracked):
                         (
@@ -1162,20 +1967,32 @@ class LiveStreamManager:
                             raw_name,
                             raw_sim,
                             fr_skipped_now,
+                            is_buffering,
+                            buf_tick,
                         ) = resolved_map[i]
+                        if (not is_buffering) and name and name != "Unknown" and track_id is not None:
+                            name, sim = self._remember_first_name(int(track_id), name, sim)
                         x1, y1, x2, y2 = [int(v) for v in bbox]
-                        meta = self.engine.metadata.get(name, {}) if name != "Unknown" else {}
-                        thumb_url = self.engine.get_primary_thumb_url(name) if name != "Unknown" else None
-                        poi_info = self.engine._person_poi_info_locked(name) if name != "Unknown" else {"is_poi": False, "priority": None, "poi_libraries": []}
+                        is_known = (not is_buffering) and (name != "Unknown") and bool(name)
+                        meta = self.engine.metadata.get(name, {}) if is_known else {}
+                        thumb_url = self.engine.get_primary_thumb_url(name) if is_known else None
+                        poi_info = self.engine._person_poi_info_locked(name) if is_known else {"is_poi": False, "priority": None, "poi_libraries": []}
                         enrolled_raw = meta.get("enrolled_at", "")
                         surv_time = enrolled_raw[:19].replace("T", " ") if enrolled_raw else time_str
 
+                        yaw_deg, pitch_deg, roll_deg, pose_ok = pose_map.get(i, (0.0, 0.0, 0.0, True))
                         f_dict = {
                             "track_id": track_id,
                             "name": name,
                             "raw_name": raw_name,
                             "sticky_held": sticky_held,
                             "fr_skipped": fr_skipped_now,
+                            "buffering": is_buffering,
+                            "buffer_tick": buf_tick,
+                            "yaw": yaw_deg,
+                            "pitch": pitch_deg,
+                            "roll": roll_deg,
+                            "pose_ok": pose_ok,
                             "similarity": round(sim, 4),
                             "raw_similarity": round(raw_sim, 4),
                             "det_score": round(det_score, 4),
@@ -1188,6 +2005,7 @@ class LiveStreamManager:
                             "is_poi": poi_info["is_poi"],
                             "poi_priority": poi_info["priority"],
                             "poi_libraries": poi_info["poi_libraries"],
+                            "run_id": run_id,
                         }
                         faces_now.append(f_dict)
                         overlays_now.append(
@@ -1196,6 +2014,8 @@ class LiveStreamManager:
                                 "name": name,
                                 "similarity": sim,
                                 "sticky_held": sticky_held,
+                                "buffering": is_buffering,
+                                "buffer_tick": buf_tick,
                                 "track_id": track_id,
                                 "is_poi": poi_info["is_poi"],
                                 "poi_priority": poi_info["priority"],
@@ -1204,6 +2024,41 @@ class LiveStreamManager:
                         )
 
                 ai_win_frames += 1
+                if pending_video_key and pending_vframe_idx >= 0:
+                    compact_entries = [
+                        {
+                            "t": f["track_id"],
+                            "n": f["name"],
+                            "s": f["similarity"],
+                            "d": f["det_score"],
+                            "b": f["bbox"],
+                            "h": f["sticky_held"],
+                            "buf": f["buffering"],
+                            "bt": f["buffer_tick"],
+                            "y": f["yaw"],
+                            "p": f["pitch"],
+                            "r": f["roll"],
+                            "po": f["pose_ok"],
+                        }
+                        for f in faces_now
+                    ]
+                    save_snapshot = None
+                    with self._rec_lock:
+                        if (
+                            self._active_video_key == pending_video_key
+                            and self._active_cache_fp == pending_cache_fp
+                        ):
+                            self._recording_frames[pending_vframe_idx] = compact_entries
+                            if len(self._recording_frames) % 150 == 0:
+                                save_snapshot = dict(self._recording_frames)
+                    if save_snapshot is not None and self.rec_cache is not None:
+                        self.rec_cache.save(
+                            pending_video_key,
+                            pending_cache_fp,
+                            save_snapshot,
+                            meta={"title": cam_title},
+                        )
+
                 ai_elapsed = time.time() - ai_win_start
                 if ai_elapsed >= 1.0:
                     cur_ai_fps = round(ai_win_frames / ai_elapsed, 1)
@@ -1223,6 +2078,8 @@ class LiveStreamManager:
                     self._overlay_ts = time.time()
 
                     for idx_f, f in enumerate(faces_now):
+                        if f.get("buffering"):
+                            continue
                         key = f"{f['track_id']}:{f['name']}"
                         if now_ts - self._last_event_time.get(key, 0.0) >= self.event_cooldown:
                             self._last_event_time[key] = now_ts
@@ -1250,6 +2107,8 @@ class LiveStreamManager:
                         pass
             except Exception:
                 pass
+            finally:
+                self.engine.exit_inference()
 
     def _io_worker(self):
         """Background I/O worker for face crops, panoramic snapshots, alarms, and candidate clustering."""
@@ -1377,7 +2236,23 @@ class LiveStreamManager:
                             if self.get_library_group_cb is not None
                             else "Friends Cast"
                         ),
+                        track_id=f.get("track_id"),
+                        slot_id=self.slot_id,
+                        run_id=f.get("run_id"),
                     )
+                elif (
+                    cap_url
+                    and f.get("name")
+                    and f["name"] != "Unknown"
+                    and f.get("track_id") is not None
+                    and f.get("run_id") is not None
+                    and self.candidate_clusterer is not None
+                ):
+                    taken = self.candidate_clusterer.take_track_samples(
+                        self.slot_id, f["run_id"], f["track_id"]
+                    )
+                    if taken and self.on_track_resolved_cb is not None:
+                        self.on_track_resolved_cb(self.slot_id, f["name"], f["similarity"], taken)
             except Exception:
                 pass
 
@@ -1404,6 +2279,15 @@ class LiveStreamManager:
                 "loop": self.loop,
                 "tracker_type": self.tracker_type,
                 "sticky_identity": self.sticky_identity,
+                "fr_batch_size": self.fr_batch_size,
+                "fr_batch_max_wait_frames": self.fr_batch_max_wait_frames,
+                "fr_max_yaw_deg": self.fr_max_yaw_deg,
+                "fr_max_pitch_deg": self.fr_max_pitch_deg,
+                "fr_max_roll_deg": self.fr_max_roll_deg,
+                "fr_det_conf": self.fr_det_conf,
+                "fr_reverify_skip_frames": self.fr_reverify_skip_frames,
+                "cache_hit": self.cache_hit,
+                "cached_frames": self.cached_frames_count,
                 "fps": self.fps,
                 "ai_fps": self.ai_fps,
                 "frames_processed": self.frames_processed,
@@ -1452,6 +2336,7 @@ class MultiStreamManager:
         self.candidate_clusterer = candidate_clusterer
         self.analytics_db = analytics_db
         self.yt_cache = YouTubeVideoCache(project_root)
+        self.rec_cache = RecognitionResultCache(project_root)
         self.lock = threading.RLock()
 
         friends_path = str(project_root / "samples" / "videos" / "Friends.mp4")
@@ -1537,9 +2422,16 @@ class MultiStreamManager:
                 get_library_group_cb=self.get_active_preset_name,
                 candidate_clusterer=candidate_clusterer,
                 yt_cache=self.yt_cache,
+                rec_cache=self.rec_cache,
             )
             for i in range(4)
         ]
+        active_threshold = float(getattr(engine, "threshold", 0.40))
+        self._cycle_config["threshold"] = active_threshold
+        for slot in self.slots:
+            slot.threshold = active_threshold
+            slot.on_playback_end_cb = self._on_playback_end
+            slot.on_track_resolved_cb = self._on_track_resolved
 
     def _load_presets(self):
         loaded: Dict[str, dict] = {}
@@ -1724,6 +2616,30 @@ class MultiStreamManager:
             p = self.presets.get(self.active_preset_id)
             return p["name"] if p else "Friends Cast"
 
+    def schedule_gallery_claim(self) -> None:
+        from web.unknown_resolve import schedule_claim
+
+        schedule_claim(
+            self.engine,
+            self.candidate_clusterer,
+            self.analytics_db,
+            self._lookup_slot_location,
+        )
+
+    def _on_playback_end(self, slot_id: int):
+        self.schedule_gallery_claim()
+
+    def _on_track_resolved(self, slot_id: int, person_name: str, similarity: float, samples):
+        from web.unknown_resolve import record_resolved_sightings
+
+        record_resolved_sightings(
+            self.analytics_db,
+            person_name,
+            float(similarity),
+            samples,
+            self._lookup_slot_location,
+        )
+
     def _on_slot_finished(self, slot_id: int, reason: str, error_msg: str):
         with self.lock:
             if not self.auto_cycle or self.active_cycle_slot != slot_id:
@@ -1831,6 +2747,20 @@ class MultiStreamManager:
             "status": "started",
             "source": lbl,
         }
+
+    def on_recognizer_switched(self, threshold: float):
+        """Apply the active model's threshold and drop identities from the previous embedding space."""
+        saved = max(0.0, min(1.0, float(threshold)))
+        with self.lock:
+            self._cycle_config["threshold"] = saved
+            self.capture_embeddings.clear()
+        for slot in self.slots:
+            slot.update_config(threshold=saved)
+            slot.on_faces_changed()
+        try:
+            self.rec_cache.clear()
+        except Exception:
+            pass
 
     def stop_cycle(self) -> dict:
         with self.lock:
