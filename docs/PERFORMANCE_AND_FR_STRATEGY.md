@@ -25,10 +25,9 @@ This document combines the GPU speedup architecture and the track-aware Face Rec
 - Runs a startup warmup forward pass on both `yolov7-tiny41-nms.onnx` (`1x3x640x640`) and `webface_r50_norm_dynamic_simplify_cleanup.onnx` (`1x3x112x112`) to eliminate first-request CUDA kernel initialization jitter.
 - Surfaces the active execution provider (`CUDA GPU` vs `CPU`) in `GET /api/health` and the Web UI header.
 
-### 2. Multi-Frame Batched GPU Face Recognition (`extract_embeddings_from_aligned` & `match_embedding_batch`)
-- Rather than invoking `rec_sess.run()` per face per frame, uncached faces are aligned into `(3, 112, 112)` tensors, buffered per `track_id` (`FR_BATCH_SIZE`, default `6`, max wait `FR_BATCH_MAX_WAIT_FRAMES=15`), and stacked into a single `[N, 3, 112, 112]` GPU batch forward pass.
-- `match_embedding_batch()` combines the L2-normalized **mean (centroid) embedding** with **best individual crop** similarity scoring to improve recognition accuracy and reject noisy/blurry single frames.
-- **Head-Pose Gate**: 5-point landmark pose estimation (`estimate_head_pose()`) filters faces by configurable `.env` limits (`FR_MAX_YAW_DEG`, `FR_MAX_PITCH_DEG`, `FR_MAX_ROLL_DEG`) before entering the recognition batch.
+### 2. Best-Shot Face Recognition per Track (`web/best_shot.py`)
+- Recognition runs on a track's **best** few shots, not on every frame. See Part 2.
+- The top-K aligned `(3, 112, 112)` crops of every track due for a decision are stacked into one `[N, 3, 112, 112]` batch (`extract_embeddings_from_aligned`).
 
 ### 3. Decoupled Capture & Async AI Pipeline
 - For live streams (`rtsp://` and YouTube Live), `_LatestFrameGrabber` in `web/stream.py` drains `cap.read()` on a dedicated reader thread so inference always consumes the freshest frame with near-zero buffer lag.
@@ -38,7 +37,7 @@ This document combines the GPU speedup architecture and the track-aware Face Rec
 ### 4. Per-Video Recognition Result Caching (`RecognitionResultCache`)
 - For non-live videos (local files and YouTube VODs), per-frame recognition results are saved to compressed files in `outputs/rec_cache/<video_key>.json.gz` (toggleable via `FR_RESULT_CACHE=true`).
 - On subsequent plays, cached frame results replay directly with **zero GPU detection/recognition** while still emitting live alarms, captures, and analytics with standard cooldown.
-- Each cache file is tagged with a deterministic fingerprint of the face database and recognition config (`threshold`, `FR_BATCH_SIZE`, `FR_MAX_*_DEG`, `FR_DET_CONF`, `FR_REVERIFY_SKIP_FRAMES`), automatically invalidating stale caches whenever faces are enrolled, deleted, renamed, or settings change.
+- Each cache file is tagged with a deterministic fingerprint of the face database and recognition config (`threshold`, `FR_TOPK`, `FR_MAX_*_DEG`, `FR_MIN_EYE_PX`, `FR_EARLY_QUALITY`, `FR_MAX_WAIT_SEC`, `FR_DET_CONF`), automatically invalidating stale caches whenever faces are enrolled, deleted, renamed, or settings change.
 
 ### End-to-End Architecture Flow
 
@@ -50,74 +49,65 @@ flowchart LR
     C0 -- Yes --> H["Annotate + JPEG q=75\n(0 ms GPU, Replay Overlays & Alarms)"]
     C0 -- No --> C["YOLOv7-Face ONNX\n(CUDA GPU: ~4.25 ms)"]
     C --> D["Ultralytics Tracker\n(ByteTrack / BoT-SORT)"]
-    D --> E{"FR Needed?\n(should_run_fr + Pose Gate)"}
-    E -- No --> F["Cached Identity\n(0 ms, ~92-98% of faces)"]
-    E -- Yes --> G["Batched WebFace-R50\n(CUDA GPU: ~2 ms/face)"]
+    D --> E{"Best-shot window:\nscore quality, keep top-K\ndecision due?"}
+    E -- No --> F["Current track decision\n(0 ms, ~90%+ of faces)"]
+    E -- Yes --> G["Batched WebFace-R50 on top-K\n(CUDA GPU: ~2 ms/face)"]
     F --> H
     G --> H
 ```
 
 ---
 
-## Part 2: Compute-Preserving FR Scheduling (Track-ID Caching & Continuous Re-Verification)
+## Part 2: Best-Shot Recognition per Track
 
-Running face recognition on every detected face on every video frame is expensive and redundant when a tracker already maintains persistent **`track_id`**s across frames. This service pairs **Ultralytics Tracking** (`ByteTrack` / `BoT-SORT`) with a **track-aware FR scheduling policy** in `FaceTracker` (`web/tracker.py`).
+Same idea as the ISHS window finalizer: a person seen in 200 frames is recognized from the best few of those 200 frames, not from every frame and not from the first ones.
 
-### Decision Flow
+### Flow
 
 ```mermaid
 flowchart TD
-    A["Face Detected + Assigned track_id (ByteTrack / BoT-SORT)"] --> B{"Is track_id Locked?"}
-    B -- Yes --> C{"frames since last FR >= FR_REVERIFY_SKIP_FRAMES?"}
-    C -- No --> D["SKIP FR Inference\nReuse locked name & boosted confidence\n(fr_skipped += 1)"]
-    C -- Yes --> E["Single-Frame Re-check (if pose_ok)\n(fr_run += 1)"]
-    E --> F{"Matched person?"}
-    F -- "Same person" --> G["Boost confidence toward 0.99\n& reset skip-frame timer"]
-    F -- "Different person" --> H["Recalculate weighted votes\nSwitch if challenger wins; else keep with -0.03 dip"]
-    F -- "Unknown" --> I["Keep locked name (sticky_held = true)"]
-
-    B -- No --> J{"Pending consensus hit > 0?"}
-    J -- Yes --> K["Run FR / Batch Buffer (if pose_ok)"]
-    J -- No --> L{"frame_idx >= next_fr_frame?"}
-    L -- No --> M["SKIP FR Inference (Unknown backoff)\n(fr_skipped += 1)"]
-    L -- Yes --> K
-
-    K --> N{"FR matched enrolled person?"}
-    N -- Yes --> O["Increment consistent hit count\nLock track when hits >= confirm_hits"]
-    N -- No --> P["Reset pending hits\nAdvance exponential backoff:\n+4, +10, +30, +60 frames"]
+    A["Face detected + track_id (ByteTrack / BoT-SORT)"] --> B["Align 112x112 + quality score\n(size, pose, sharpness, det score)"]
+    B --> C{"Usable?\n(eye distance >= FR_MIN_EYE_PX,\nyaw/pitch within gate)"}
+    C -- No --> W["Track stays open, shot ignored"]
+    C -- Yes --> D["Keep in the track's top-K (FR_TOPK)"]
+    D --> E{"Early decision due?\nbest quality >= FR_EARLY_QUALITY,\nor FR_MAX_WAIT_SEC elapsed,\nor a better shot by FR_REEVAL_MARGIN"}
+    E -- Yes --> F["Embed top-K, quality-weighted mean,\ndrop outlier shots, match gallery\n-> name on screen"]
+    E -- No --> W
+    W --> G{"Track lost (FR_TRACK_LOST_SEC)\nor window full (FR_WINDOW_SEC)?"}
+    F --> G
+    G -- Yes --> H["Final decision on top-K\n1 event with the best shot as snapshot"]
 ```
 
-### Policy Rules & Defaults
+### Rules & Defaults (`.env`)
 
-Implemented in `FaceTracker` (`web/tracker.py`) and `LiveStreamManager` (`web/stream.py`):
+| Variable | Default | Meaning |
+| :--- | :---: | :--- |
+| `FR_TOPK` | 5 | Shots kept per track and embedded together |
+| `FR_MAX_YAW_DEG` / `FR_MAX_PITCH_DEG` | 45 / 35 | Hard pose gate. Roll is not gated: alignment removes it |
+| `FR_MIN_EYE_PX` | 10 | Faces smaller than this between the eyes are never used |
+| `FR_EARLY_QUALITY` | 0.65 | First decision as soon as one shot is this good |
+| `FR_MAX_WAIT_SEC` | 1.5 | ...or after this long with any usable shot |
+| `FR_REEVAL_MARGIN` | 0.10 | Re-decide while in view when the best shot improves by this |
+| `FR_TRACK_LOST_SEC` | 1.5 | Track unseen this long: final decision, window closed |
+| `FR_WINDOW_SEC` | 10 | Long-staying track: final decision, window rolled (identity kept) |
+| `FR_PRESENCE_INTERVAL_SEC` | 60 | Same track, same identity: report again only after this |
+| `FR_MIN_EVENT_QUALITY` | 0.30 | Appearances whose best shot is worse are not reported |
 
-1. **Consensus Locking (`confirm_hits`)**
-   - Uses `confirm_hits = 1` when multi-frame batching (`FR_BATCH_SIZE > 1`) already provides consensus across `N` frames, or `confirm_hits = 2` for single-frame mode.
-   - Prevents a single-frame false positive from permanently locking onto a track.
-
-2. **Skip-Frame Continuous Re-Verification (`FR_REVERIFY_SKIP_FRAMES`, default `15`)**
-   - Once locked (`locked = True`), `should_run_fr(track_id, frame_idx)` skips FR for `FR_REVERIFY_SKIP_FRAMES` frames (`fr_skipped += 1`), then runs a fast single-frame re-check when the face pose is within range:
-     - **Same person**: accumulates hits and smoothly boosts confidence toward `0.99` via `1 - (1 - max_sim) * 0.85^(hits - 1)`.
-     - **Different enrolled person**: updates per-candidate weighted votes (`score_sum + 0.15 * hits`) and switches identity if the challenger's cumulative evidence beats the current leader (or beats a 1-hit lock by `+0.12`); otherwise keeps the current leader with a small `-0.03` confidence dip.
-     - **Unknown** (e.g., blur, motion, partial occlusion): **keeps the locked person's name** (`sticky_held = True`).
-
-3. **Exponential Backoff on `Unknown` Tracks**
-   - Unrecognized tracks (passersby not in the database) do not run FR on every frame.
-   - Retry delays follow `UNKNOWN_BACKOFF_DELTAS = (4, 10, 30, 60)` — evaluating FR at relative frame offsets **`1, 5, 15, 45`**, then every **`60` frames** thereafter.
-
-4. **Smart Cache & Lock Invalidation**
-   - **New person enrolled (`POST /api/faces/enroll`)**: calls `invalidate_unknowns()`, resetting backoff timers on all unlocked/`Unknown` tracks so newly enrolled people in frame are recognized immediately while keeping existing locked tracks intact.
-   - **Person deleted, renamed, or DB cleared**: calls `invalidate_all_identities()`, clearing track locks and crop buffers without resetting tracker IDs, and changes the database fingerprint to auto-invalidate VOD recognition caches.
-   - **Threshold changed significantly (`|Δ| ≥ 0.05`)**: calls `invalidate_all_identities()` and invalidates stale VOD caches.
-   - **Video loop or playlist item change**: calls `tracker.reset()` to start clean on the new scene.
+- **Quality score** (0..1) = `0.30 pose + 0.25 sharpness + 0.25 size + 0.20 det score`. Sharpness is the Laplacian variance of the aligned crop.
+- **Fusion**: quality-weighted mean of the top-K embeddings. Shots with cosine < 0.30 to the mean are dropped (catches a tracker ID switch). The best shot is always kept.
+- **Cost**: a shot is aligned only if it can still enter the top-K (size, pose and det score are known first; sharpness adds at most 0.25). Each shot is embedded at most once and its feature is kept, so a final decision only embeds shots added since the last one. Early and final decisions of one frame share one batch. A gallery change re-matches the kept features without re-embedding.
+- **Similarity is the real cosine score**: there is no confidence boosting.
+- **Events**: one per appearance, sent at the final decision, using the best shot as the capture. A new event for the same track only when its identity changes or after `FR_PRESENCE_INTERVAL_SEC`.
+- **Invalidation**: enrolling re-decides Unknown tracks in view from their kept shots. Deleting, renaming, or a threshold change of `|Δ| ≥ 0.05` re-decides every track. A new video item or tracker change finalizes all open windows.
 
 ---
 
 ## Codebase Integration & Telemetry
 
-- **Core Engine**: `web/engine.py` — `CUDAExecutionProvider` setup, `preload_dlls`, startup warmup, `estimate_head_pose()`, `align_face_rgb()`, `extract_embeddings_from_aligned()`, `match_embedding_batch()`, `get_db_fingerprint()`, `active_provider` reporting.
-- **Tracker Policy**: `web/tracker.py` — `FaceTracker.should_run_fr`, `is_locked`, `get_cached_identity`, `record_fr_result` (weighted voting & confidence boosting), `invalidate_unknowns`, `invalidate_all_identities`, `get_fr_stats`.
-- **Live & VOD Stream Pipeline**: `web/stream.py` — `_LatestFrameGrabber`, `RecognitionResultCache`, per-track crop buffering, pose gating, skip-frame single re-check, `960px` / JPEG quality `75` MJPEG output.
+- **Core Engine**: `web/engine.py` — `CUDAExecutionProvider` setup, `preload_dlls`, startup warmup, `estimate_head_pose()`, `align_face_rgb()`, `extract_embeddings_from_aligned()`, `get_db_fingerprint()`, `active_provider` reporting.
+- **Tracking**: `web/tracker.py` — `FaceTracker` wraps ByteTrack / BoT-SORT only.
+- **Best-shot policy**: `web/best_shot.py` — `face_quality`, `BestShotSelector` (`observe`, `due_for_early`, `due_for_final`, `evaluate`, `should_emit`, `close`, `stats`).
+- **Live & VOD Stream Pipeline**: `web/stream.py` — `_LatestFrameGrabber`, `RecognitionResultCache`, best-shot windows wired into `_ai_worker`, one event per appearance, `960px` / JPEG quality `75` MJPEG output.
 - **API & Cache Management**: `web/app.py` — `GET /api/health`, `GET /api/stream/status`, `GET /api/cache/recognition`, `DELETE /api/cache/recognition`, enrollment/delete invalidation hooks.
 - **UI Telemetry**: `web/static/index.html` displays the active GPU provider and a live **`FR Saved: XX%`** badge in the stream HUD.
 
@@ -127,11 +117,12 @@ Implemented in `FaceTracker` (`web/tracker.py`) and `LiveStreamManager` (`web/st
   "fr_run": 11,
   "fr_skipped": 140,
   "fr_saved_pct": 92.7,
-  "fr_batch_size": 6,
-  "fr_reverify_skip_frames": 15,
-  "fr_max_yaw_deg": 75.0,
-  "fr_max_pitch_deg": 55.0,
-  "fr_max_roll_deg": 60.0,
+  "fr_top_k": 5,
+  "fr_early_quality": 0.65,
+  "fr_window_sec": 10.0,
+  "fr_max_yaw_deg": 45.0,
+  "fr_max_pitch_deg": 35.0,
+  "fr_tracks_open": 2,
   "fr_det_conf": 0.2,
   "cache_hit": true,
   "cached_frames": 70

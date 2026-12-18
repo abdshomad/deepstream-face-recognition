@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -15,8 +16,11 @@ from typing import Dict, List, Optional
 
 import cv2
 
+from web.best_shot import BestShotConfig, BestShotSelector
 from web.engine import FaceRecognitionEngine
 from web.tracker import FaceTracker
+
+log = logging.getLogger(__name__)
 
 
 def is_youtube_url(url: str) -> bool:
@@ -482,7 +486,6 @@ class LiveStreamManager:
         self.skip_delta = 0
         self._manual_stop = False
         self._run_id = 0
-        self._track_first_name: Dict[int, tuple] = {}
         self.thread: Optional[threading.Thread] = None
         self.ai_thread: Optional[threading.Thread] = None
         self.io_thread: Optional[threading.Thread] = None
@@ -522,41 +525,15 @@ class LiveStreamManager:
         self.total_captures_today = 0
         self._last_event_time: Dict[str, float] = {}
         self._last_capture_time: Dict[str, float] = {}
-        self._track_embeddings: Dict[int, object] = {}
-        self._track_crop_buffers: Dict[int, dict] = {}
-        try:
-            self.fr_batch_size = max(1, min(32, int(os.getenv("FR_BATCH_SIZE", "6"))))
-        except ValueError:
-            self.fr_batch_size = 6
-        try:
-            self.fr_batch_max_wait_frames = max(
-                2, min(120, int(os.getenv("FR_BATCH_MAX_WAIT_FRAMES", "15")))
-            )
-        except ValueError:
-            self.fr_batch_max_wait_frames = 15
-        try:
-            self.fr_max_yaw_deg = max(0.0, min(90.0, float(os.getenv("FR_MAX_YAW_DEG", "75"))))
-        except ValueError:
-            self.fr_max_yaw_deg = 75.0
-        try:
-            self.fr_max_pitch_deg = max(0.0, min(90.0, float(os.getenv("FR_MAX_PITCH_DEG", "55"))))
-        except ValueError:
-            self.fr_max_pitch_deg = 55.0
-        try:
-            self.fr_max_roll_deg = max(0.0, min(90.0, float(os.getenv("FR_MAX_ROLL_DEG", "60"))))
-        except ValueError:
-            self.fr_max_roll_deg = 60.0
+        # Best-shot FR: see web/best_shot.py (FR_TOPK, FR_EARLY_QUALITY, FR_WINDOW_SEC, ...).
+        self.fr_cfg = BestShotConfig.from_env()
         try:
             self.fr_det_conf = max(0.05, min(0.95, float(os.getenv("FR_DET_CONF", "0.20"))))
         except ValueError:
             self.fr_det_conf = 0.20
-        try:
-            self.fr_reverify_skip_frames = max(
-                0, min(600, int(os.getenv("FR_REVERIFY_SKIP_FRAMES", "15")))
-            )
-        except ValueError:
-            self.fr_reverify_skip_frames = 15
         self._tracker: Optional[FaceTracker] = None
+        self._selector: Optional[BestShotSelector] = None
+        self._selector_reset = False
         self.captures_dir = Path(__file__).resolve().parent.parent / "outputs" / "captures"
         self.captures_dir.mkdir(parents=True, exist_ok=True)
         self._saved_capture_files: deque = deque(maxlen=240)
@@ -633,17 +610,11 @@ class LiveStreamManager:
             self.current_faces = []
             self.recent_events.clear()
             self._last_event_time.clear()
-            self._track_embeddings.clear()
-            self._track_crop_buffers.clear()
-            self._track_first_name.clear()
             self._overlay_faces = []
             self._overlay_ts = 0.0
-            self._tracker = FaceTracker(
-                tracker_type=self.tracker_type,
-                sticky_identity=self.sticky_identity,
-                confirm_hits=1 if self.fr_batch_size > 1 else 2,
-                reverify_interval=self.fr_reverify_skip_frames,
-            )
+            self._tracker = FaceTracker(tracker_type=self.tracker_type)
+            self._selector = BestShotSelector(self.fr_cfg)
+            self._selector_reset = False
 
         with self._ai_lock:
             self._ai_pending_frame = None
@@ -686,7 +657,6 @@ class LiveStreamManager:
             self.running = False
             self.current_faces = []
             self._overlay_faces = []
-            self._track_crop_buffers.clear()
 
     def skip(self, delta: int = 1) -> dict:
         with self.lock:
@@ -761,28 +731,16 @@ class LiveStreamManager:
             return target
 
     def on_face_enrolled(self):
-        """Reset Unknown backoffs so unrecognized faces in frame get re-checked immediately."""
+        """Re-recognize Unknown tracks in view from their best shots against the new gallery."""
         with self.lock:
-            self._track_crop_buffers.clear()
-            if self._tracker is not None:
-                self._tracker.invalidate_unknowns()
+            if self._selector is not None:
+                self._selector.invalidate(unknown_only=True)
 
     def on_faces_changed(self):
-        """Clear all track locks when a person is deleted or the database is cleared."""
+        """Re-recognize every track in view when a person is deleted or the database is cleared."""
         with self.lock:
-            self._track_crop_buffers.clear()
-            self._track_first_name.clear()
-            if self._tracker is not None:
-                self._tracker.invalidate_all_identities()
-
-    def _remember_first_name(self, track_id: int, name: str, sim: float):
-        """Keep the first enrolled name for this track until the playback ends."""
-        with self.lock:
-            first = self._track_first_name.get(track_id)
-            if first is None:
-                self._track_first_name[track_id] = (name, float(sim))
-                return name, float(sim)
-            return first
+            if self._selector is not None:
+                self._selector.invalidate()
 
     def on_person_renamed(self, old_name: str, new_name: str):
         """Sync renamed person across live overlays, active tracker, events, captures, and alarms."""
@@ -801,9 +759,12 @@ class LiveStreamManager:
                 self._last_event_time[new_name] = self._last_event_time.pop(old_name)
             if old_name in self._last_capture_time:
                 self._last_capture_time[new_name] = self._last_capture_time.pop(old_name)
-            self._track_crop_buffers.clear()
-            if self._tracker is not None:
-                self._tracker.invalidate_all_identities()
+            if self._selector is not None:
+                for win in self._selector.windows.values():
+                    if win.name == old_name:
+                        win.name = new_name
+                    if win.emitted_name == old_name:
+                        win.emitted_name = new_name
 
     def update_config(
         self,
@@ -815,27 +776,20 @@ class LiveStreamManager:
         with self.lock:
             if threshold is not None:
                 new_thresh = max(0.0, min(1.0, float(threshold)))
-                if abs(new_thresh - self.threshold) >= 0.05 and self._tracker is not None:
-                    self._tracker.invalidate_all_identities()
+                if abs(new_thresh - self.threshold) >= 0.05 and self._selector is not None:
+                    self._selector.invalidate()
                 self.threshold = new_thresh
             if loop is not None:
                 self.loop = bool(loop)
             if sticky_identity is not None:
-                self.sticky_identity = bool(sticky_identity)
-                if self._tracker is not None:
-                    self._tracker.sticky_identity = self.sticky_identity
+                self.sticky_identity = bool(sticky_identity)  # kept for the API; best-shot ignores it
             if tracker_type is not None:
                 new_t = tracker_type.lower()
                 if new_t != self.tracker_type:
                     self.tracker_type = new_t
                     if self.running:
-                        self._track_crop_buffers.clear()
-                        self._tracker = FaceTracker(
-                            tracker_type=self.tracker_type,
-                            sticky_identity=self.sticky_identity,
-                            confirm_hits=1 if self.fr_batch_size > 1 else 2,
-                            reverify_interval=self.fr_reverify_skip_frames,
-                        )
+                        self._tracker = FaceTracker(tracker_type=self.tracker_type)
+                        self._selector_reset = True
             return {
                 "threshold": self.threshold,
                 "loop": self.loop,
@@ -958,19 +912,14 @@ class LiveStreamManager:
         db_fp = self.engine.get_db_fingerprint()
         with self.lock:
             cfg = (
-                f"{db_fp}|t={self.threshold:.2f}|b={self.fr_batch_size}"
-                f"|w={self.fr_batch_max_wait_frames}|y={self.fr_max_yaw_deg:.1f}"
-                f"|p={self.fr_max_pitch_deg:.1f}|r={self.fr_max_roll_deg:.1f}"
-                f"|dc={self.fr_det_conf:.2f}|rv={self.fr_reverify_skip_frames}"
+                f"{db_fp}|t={self.threshold:.2f}|{self.fr_cfg.fingerprint()}"
+                f"|dc={self.fr_det_conf:.2f}|bestshot1"
             )
         return hashlib.sha1(cfg.encode("utf-8")).hexdigest()[:20]
 
-    # A track that never earned a name can still be assigned when a crop
-    # clears this score. The live match threshold stays where the user set it.
-    _UNNAMED_TRACK_THRESHOLD = 0.19
-
     def _name_cached_tracks(self, frames: Dict[int, List[dict]], cap) -> bool:
-        """Fill unknown frames from a name this track already earned, then match the rest at 0.20.
+        """Fill unknown frames from a name this track already earned, then re-match the rest
+        at the normal threshold (a low bar here would only add wrong names).
 
         Returns True when any stored label changed. Does not add crops to the gallery.
         """
@@ -1010,7 +959,7 @@ class LiveStreamManager:
                 name, sim = self._match_playback_crop(frame, box)
                 if name and name != "Unknown" and sim > best_sim:
                     best_name, best_sim = name, sim
-            if best_name != "Unknown" and best_sim >= self._UNNAMED_TRACK_THRESHOLD:
+            if best_name != "Unknown" and best_sim >= self.threshold:
                 assigned[tid] = (best_name, best_sim)
         if assigned:
             changed = self._paint_track_name(frames, assigned) or changed
@@ -1085,7 +1034,7 @@ class LiveStreamManager:
         if landmarks is None or best_iou < 0.10:
             return "Unknown", 0.0
         feat = self.engine.extract_embedding(frame, landmarks)
-        return self.engine.match_embedding(feat, self._UNNAMED_TRACK_THRESHOLD)
+        return self.engine.match_embedding(feat, self.threshold)
 
     def _hydrate_cached_frame(
         self, cached_items: List[dict], time_str: str
@@ -1285,8 +1234,8 @@ class LiveStreamManager:
                         self.source_label = f"[{idx + 1}/{total_items}] {item_title}"
                     else:
                         self.source_label = item_title
-                    if self._tracker is not None:
-                        self._tracker.reset()
+                    # The AI thread resets the tracker and closes open windows (it owns both).
+                    self._selector_reset = True
 
                 cur_url = item.get("direct_url") or item.get("url", "")
                 is_rtsp = cur_url.lower().startswith("rtsp://")
@@ -1436,7 +1385,7 @@ class LiveStreamManager:
                                         if f.get("buffering"):
                                             continue
                                         key = f"{f['track_id']}:{f['name']}"
-                                        if now_ts - self._last_event_time.get(key, 0.0) >= self.event_cooldown:
+                                        if now_ts - self._last_event_time.get(key, 0.0) >= self.fr_cfg.presence_interval_sec:
                                             self._last_event_time[key] = now_ts
                                             to_enqueue.append(
                                                 (
@@ -1766,31 +1715,102 @@ class LiveStreamManager:
                 cv2.LINE_AA,
             )
 
-    @staticmethod
-    def _resolved_while_waiting(tracker, track_id, ticks: int):
-        """Keep a known name on screen while more crops are still being collected."""
-        name, sim, sticky = ("", 0.0, False)
-        if tracker is not None and track_id is not None:
-            name, sim, sticky = tracker.peek_identity(track_id)
-        if name:
-            return (name, sim, sticky, name, sim, True, False, 0)
-        return ("", 0.0, False, "", 0.0, True, True, ticks)
+    def _face_entry(
+        self,
+        track_id,
+        name: str,
+        sim: float,
+        bbox,
+        det_score: float,
+        pose,
+        quality: float,
+        buffering: bool,
+        buf_tick: int,
+        run_id: int,
+        time_str: str,
+    ) -> tuple[dict, dict]:
+        """Build the face dict (status, events, cache) and overlay dict. Caller holds engine.lock."""
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+        is_known = (not buffering) and bool(name) and name != "Unknown"
+        meta = self.engine.metadata.get(name, {}) if is_known else {}
+        thumb_url = self.engine.get_primary_thumb_url(name) if is_known else None
+        poi_info = (
+            self.engine._person_poi_info_locked(name)
+            if is_known
+            else {"is_poi": False, "priority": None, "poi_libraries": []}
+        )
+        enrolled_raw = meta.get("enrolled_at", "")
+        surv_time = enrolled_raw[:19].replace("T", " ") if enrolled_raw else time_str
+        yaw_deg, pitch_deg, roll_deg = pose
+        face = {
+            "track_id": track_id,
+            "name": name,
+            "raw_name": name,
+            "sticky_held": False,
+            "fr_skipped": False,
+            "buffering": buffering,
+            "buffer_tick": buf_tick,
+            "yaw": yaw_deg,
+            "pitch": pitch_deg,
+            "roll": roll_deg,
+            "pose_ok": quality > 0,
+            "quality": round(float(quality), 3),
+            "similarity": round(float(sim), 4),
+            "raw_similarity": round(float(sim), 4),
+            "det_score": round(float(det_score), 4),
+            "bbox": [x1, y1, x2, y2],
+            "id_number": meta.get("id_number", ""),
+            "department": meta.get("department", ""),
+            "notes": meta.get("notes", ""),
+            "thumb_url": thumb_url,
+            "surv_time": surv_time,
+            "is_poi": poi_info["is_poi"],
+            "poi_priority": poi_info["priority"],
+            "poi_libraries": poi_info["poi_libraries"],
+            "run_id": run_id,
+        }
+        overlay = {
+            "bbox": [x1, y1, x2, y2],
+            "name": name,
+            "similarity": sim,
+            "sticky_held": False,
+            "buffering": buffering,
+            "buffer_tick": buf_tick,
+            "track_id": track_id,
+            "is_poi": poi_info["is_poi"],
+            "poi_priority": poi_info["priority"],
+        }
+        return face, overlay
 
-    def _is_pose_acceptable(self, yaw: float, pitch: float, roll: float) -> bool:
-        if self.fr_max_yaw_deg > 0 and abs(yaw) > self.fr_max_yaw_deg:
-            return False
-        if self.fr_max_pitch_deg > 0 and abs(pitch) > self.fr_max_pitch_deg:
-            return False
-        if self.fr_max_roll_deg > 0 and abs(roll) > self.fr_max_roll_deg:
-            return False
-        return True
+    def _report(self, selector, finals, now_ts, run_id, cam_title, now_iso, time_str) -> list:
+        """I/O jobs for decided windows worth reporting (best shot as snapshot); then close them.
+
+        Caller holds engine.lock.
+        """
+        jobs = []
+        for win, reason in finals:
+            if selector.should_emit(win, now_ts):
+                best = win.best
+                face, _ = self._face_entry(
+                    win.track_id, win.name or "Unknown", win.sim, best.bbox, best.det_score,
+                    best.pose, best.quality, False, 0, run_id, time_str,
+                )
+                jobs.append((best.frame, face, win.rep_feat, cam_title, now_iso, time_str, self.frames_processed))
+                selector.mark_emitted(win, now_ts)
+            selector.close(win, reason, now_ts)
+        return jobs
 
     def _ai_worker(self):
-        """Asynchronous AI detection + tracking + recognition loop; never blocks video playback."""
+        """Detection + tracking + best-shot recognition loop; never blocks video playback.
+
+        Every frame: detect, track, and score each face shot (cheap). Recognition only
+        runs on a track's top-K shots: early when a shot is good enough (so the name
+        shows while the person is in view), again when a clearly better shot arrives,
+        and finally when the track is lost or its window ends. One event per appearance.
+        """
         last_seq = 0
         ai_win_start = time.time()
         ai_win_frames = 0
-
         while not self.stop_event.is_set():
             self._ai_wake.wait(timeout=0.15)
             self._ai_wake.clear()
@@ -1808,220 +1828,56 @@ class LiveStreamManager:
 
             self.engine.enter_inference()
             try:
-                with self.engine.lock:
-                    dets = self.engine.detect_faces(frame, conf_thresh=self.fr_det_conf)
-
                 with self.lock:
                     tracker = self._tracker
+                    selector = self._selector
+                    reset_selector = self._selector_reset
+                    self._selector_reset = False
                     cur_thresh = self.threshold
                     run_id = self._run_id
                     cam_title = (self.current_item_title or self.source_label or f"CAM-{self.slot_id + 1}").strip()
                 if cam_title.startswith("YouTube: "):
                     cam_title = cam_title[len("YouTube: "):].strip()
+                if tracker is None or selector is None:
+                    continue
 
-                tracked = (
-                    tracker.update(dets, frame)
-                    if tracker is not None
-                    else [(None, b, s, l) for b, s, l in dets]
-                )
-
-                faces_now = []
-                overlays_now = []
                 now_ts = time.time()
                 now_iso = datetime.now(timezone.utc).isoformat()
                 time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                to_enqueue = []
 
-                with self.engine.lock:
-                    cur_ai_idx = self.ai_frames_processed + 1
-                    rgb_frame = None
-                    batch_jobs = []
-                    resolved_map = {}
-                    frame_feats = {}
-                    pose_map = {}
+                embed = self.engine.extract_embeddings_from_aligned
+                match = lambda feat: self.engine._match_embedding_impl(feat, cur_thresh)
 
-                    for i, (track_id, bbox, det_score, lms) in enumerate(tracked):
-                        yaw, pitch, roll = self.engine.estimate_head_pose(lms)
-                        pose_ok = self._is_pose_acceptable(yaw, pitch, roll)
-                        pose_map[i] = (yaw, pitch, roll, pose_ok)
-
-                        if tracker is not None and not tracker.should_run_fr(
-                            track_id, cur_ai_idx
-                        ):
-                            name, sim, sticky_held = tracker.get_cached_identity(track_id)
-                            resolved_map[i] = (name, sim, sticky_held, name, sim, True, False, 0)
-                            if track_id is not None and track_id in self._track_embeddings:
-                                frame_feats[i] = self._track_embeddings[track_id]
-                        else:
-                            is_locked_reverify = (
-                                tracker is not None and tracker.is_locked(track_id)
-                            )
-                            if is_locked_reverify:
-                                # Already recognized: fast single-frame re-check when pose is valid;
-                                # keep cached label smoothly without flicker if pose is out of range.
-                                if pose_ok:
-                                    if rgb_frame is None:
-                                        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                                    aligned = self.engine.align_face_rgb(rgb_frame, lms)
-                                    batch_jobs.append((i, track_id, [aligned]))
-                                else:
-                                    name, sim, sticky_held = tracker.get_cached_identity(track_id)
-                                    resolved_map[i] = (name, sim, sticky_held, name, sim, True, False, 0)
-                                    if track_id is not None and track_id in self._track_embeddings:
-                                        frame_feats[i] = self._track_embeddings[track_id]
-                            elif track_id is not None and self.fr_batch_size > 1:
-                                buf = self._track_crop_buffers.get(track_id)
-                                if buf is None:
-                                    buf = {
-                                        "crops": [],
-                                        "first_valid_frame": None,
-                                        "last_frame": cur_ai_idx,
-                                        "ticks": 0,
-                                    }
-                                    self._track_crop_buffers[track_id] = buf
-                                buf["last_frame"] = cur_ai_idx
-                                buf["ticks"] += 1
-                                if pose_ok:
-                                    if rgb_frame is None:
-                                        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                                    aligned = self.engine.align_face_rgb(rgb_frame, lms)
-                                    buf["crops"].append(aligned)
-                                    if buf["first_valid_frame"] is None:
-                                        buf["first_valid_frame"] = cur_ai_idx
-
-                                ready_full = len(buf["crops"]) >= self.fr_batch_size
-                                ready_timeout = (
-                                    len(buf["crops"]) >= 1
-                                    and buf["first_valid_frame"] is not None
-                                    and (cur_ai_idx - buf["first_valid_frame"]) >= self.fr_batch_max_wait_frames
-                                )
-                                if ready_full or ready_timeout:
-                                    crops_to_run = buf["crops"]
-                                    del self._track_crop_buffers[track_id]
-                                    batch_jobs.append((i, track_id, crops_to_run))
-                                else:
-                                    resolved_map[i] = self._resolved_while_waiting(
-                                        tracker, track_id, buf["ticks"]
-                                    )
-                            else:
-                                if pose_ok:
-                                    if rgb_frame is None:
-                                        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                                    aligned = self.engine.align_face_rgb(rgb_frame, lms)
-                                    batch_jobs.append((i, track_id, [aligned]))
-                                else:
-                                    resolved_map[i] = self._resolved_while_waiting(
-                                        tracker, track_id, cur_ai_idx
-                                    )
-
-                    if batch_jobs:
-                        all_aligned = []
-                        job_slices = []
-                        for i, track_id, crops in batch_jobs:
-                            start_idx = len(all_aligned)
-                            all_aligned.extend(crops)
-                            job_slices.append((i, track_id, start_idx, len(all_aligned)))
-
-                        all_feats = self.engine.extract_embeddings_from_aligned(all_aligned)
-                        for i, track_id, start_idx, end_idx in job_slices:
-                            track_feats = all_feats[start_idx:end_idx]
-                            raw_name, raw_sim, rep_feat = self.engine.match_embedding_batch(
-                                track_feats, cur_thresh
-                            )
-                            frame_feats[i] = rep_feat
-                            if track_id is not None:
-                                self._track_embeddings[track_id] = rep_feat
-                                if len(self._track_embeddings) > 300:
-                                    self._track_embeddings.pop(next(iter(self._track_embeddings)))
-                            if tracker is not None:
-                                name, sim, sticky_held = tracker.record_fr_result(
-                                    track_id, cur_ai_idx, raw_name, raw_sim
-                                )
-                            else:
-                                name, sim, sticky_held = raw_name, raw_sim, False
-                            resolved_map[i] = (
-                                name,
-                                sim,
-                                sticky_held,
-                                raw_name,
-                                raw_sim,
-                                False,
-                                False,
-                                0,
-                            )
-
-                    # Prune stale crop buffers for tracks that left the frame before reaching batch size
-                    if self._track_crop_buffers:
-                        stale_tids = [
-                            tid
-                            for tid, entry in self._track_crop_buffers.items()
-                            if (cur_ai_idx - entry["last_frame"]) > 60
-                        ]
-                        for tid in stale_tids:
-                            self._track_crop_buffers.pop(tid, None)
-
-                    for i, (track_id, bbox, det_score, lms) in enumerate(tracked):
-                        (
-                            name,
-                            sim,
-                            sticky_held,
-                            raw_name,
-                            raw_sim,
-                            fr_skipped_now,
-                            is_buffering,
-                            buf_tick,
-                        ) = resolved_map[i]
-                        if (not is_buffering) and name and name != "Unknown" and track_id is not None:
-                            name, sim = self._remember_first_name(int(track_id), name, sim)
-                        x1, y1, x2, y2 = [int(v) for v in bbox]
-                        is_known = (not is_buffering) and (name != "Unknown") and bool(name)
-                        meta = self.engine.metadata.get(name, {}) if is_known else {}
-                        thumb_url = self.engine.get_primary_thumb_url(name) if is_known else None
-                        poi_info = self.engine._person_poi_info_locked(name) if is_known else {"is_poi": False, "priority": None, "poi_libraries": []}
-                        enrolled_raw = meta.get("enrolled_at", "")
-                        surv_time = enrolled_raw[:19].replace("T", " ") if enrolled_raw else time_str
-
-                        yaw_deg, pitch_deg, roll_deg, pose_ok = pose_map.get(i, (0.0, 0.0, 0.0, True))
-                        f_dict = {
-                            "track_id": track_id,
-                            "name": name,
-                            "raw_name": raw_name,
-                            "sticky_held": sticky_held,
-                            "fr_skipped": fr_skipped_now,
-                            "buffering": is_buffering,
-                            "buffer_tick": buf_tick,
-                            "yaw": yaw_deg,
-                            "pitch": pitch_deg,
-                            "roll": roll_deg,
-                            "pose_ok": pose_ok,
-                            "similarity": round(sim, 4),
-                            "raw_similarity": round(raw_sim, 4),
-                            "det_score": round(det_score, 4),
-                            "bbox": [x1, y1, x2, y2],
-                            "id_number": meta.get("id_number", ""),
-                            "department": meta.get("department", ""),
-                            "notes": meta.get("notes", ""),
-                            "thumb_url": thumb_url,
-                            "surv_time": surv_time,
-                            "is_poi": poi_info["is_poi"],
-                            "poi_priority": poi_info["priority"],
-                            "poi_libraries": poi_info["poi_libraries"],
-                            "run_id": run_id,
-                        }
-                        faces_now.append(f_dict)
-                        overlays_now.append(
-                            {
-                                "bbox": [x1, y1, x2, y2],
-                                "name": name,
-                                "similarity": sim,
-                                "sticky_held": sticky_held,
-                                "buffering": is_buffering,
-                                "buffer_tick": buf_tick,
-                                "track_id": track_id,
-                                "is_poi": poi_info["is_poi"],
-                                "poi_priority": poi_info["priority"],
-                                "lms": [[float(lx), float(ly)] for lx, ly in lms],
-                            }
+                if reset_selector:
+                    # New video item or tracker: track ids restart, so decide and report every open window.
+                    tracker.reset()
+                    with self.engine.lock:
+                        to_enqueue += self._report(
+                            selector, selector.flush(now_ts, embed, match),
+                            now_ts, run_id, cam_title, now_iso, time_str,
                         )
+
+                dets = self.engine.detect_faces(frame, conf_thresh=self.fr_det_conf)
+                tracked = [t for t in tracker.update(dets, frame) if t[0] is not None]
+
+                faces_now = []
+                overlays_now = []
+                with self.engine.lock:
+                    faces_in = [
+                        (int(tid), bbox, det, lms, self.engine.estimate_head_pose(lms))
+                        for tid, bbox, det, lms in tracked
+                    ]
+                    views, finals = selector.step(now_ts, frame, faces_in, self.engine.align_face, embed, match)
+                    for (tid, bbox, det, _lms, pose), (win, quality) in zip(faces_in, views):
+                        buffering = not win.evaluated
+                        face, overlay = self._face_entry(
+                            tid, "" if buffering else (win.name or "Unknown"), win.sim,
+                            bbox, det, pose, quality, buffering, win.observations, run_id, time_str,
+                        )
+                        faces_now.append(face)
+                        overlays_now.append(overlay)
+                    to_enqueue += self._report(selector, finals, now_ts, run_id, cam_title, now_iso, time_str)
 
                 ai_win_frames += 1
                 if pending_video_key and pending_vframe_idx >= 0:
@@ -2067,7 +1923,6 @@ class LiveStreamManager:
                 else:
                     cur_ai_fps = None
 
-                to_enqueue = []
                 with self.lock:
                     self.ai_frames_processed += 1
                     self.total_detections += len(faces_now)
@@ -2076,24 +1931,6 @@ class LiveStreamManager:
                     self.current_faces = faces_now
                     self._overlay_faces = overlays_now
                     self._overlay_ts = time.time()
-
-                    for idx_f, f in enumerate(faces_now):
-                        if f.get("buffering"):
-                            continue
-                        key = f"{f['track_id']}:{f['name']}"
-                        if now_ts - self._last_event_time.get(key, 0.0) >= self.event_cooldown:
-                            self._last_event_time[key] = now_ts
-                            to_enqueue.append(
-                                (
-                                    frame,
-                                    f,
-                                    frame_feats.get(idx_f),
-                                    cam_title,
-                                    now_iso,
-                                    time_str,
-                                    self.frames_processed,
-                                )
-                            )
 
                 for job in to_enqueue:
                     if self._io_queue.full():
@@ -2106,7 +1943,7 @@ class LiveStreamManager:
                     except Exception:
                         pass
             except Exception:
-                pass
+                log.exception("slot %s: AI frame failed", self.slot_id)
             finally:
                 self.engine.exit_inference()
 
@@ -2254,13 +2091,13 @@ class LiveStreamManager:
                     if taken and self.on_track_resolved_cb is not None:
                         self.on_track_resolved_cb(self.slot_id, f["name"], f["similarity"], taken)
             except Exception:
-                pass
+                log.exception("slot %s: event I/O failed", self.slot_id)
 
     def get_status(self) -> dict:
         with self.lock:
             fr_stats = (
-                self._tracker.get_fr_stats()
-                if self._tracker is not None
+                self._selector.stats()
+                if self._selector is not None
                 else {"fr_run": 0, "fr_skipped": 0, "fr_saved_pct": 0.0}
             )
             title = self.current_item_title or self.source_label
@@ -2279,13 +2116,13 @@ class LiveStreamManager:
                 "loop": self.loop,
                 "tracker_type": self.tracker_type,
                 "sticky_identity": self.sticky_identity,
-                "fr_batch_size": self.fr_batch_size,
-                "fr_batch_max_wait_frames": self.fr_batch_max_wait_frames,
-                "fr_max_yaw_deg": self.fr_max_yaw_deg,
-                "fr_max_pitch_deg": self.fr_max_pitch_deg,
-                "fr_max_roll_deg": self.fr_max_roll_deg,
+                "fr_top_k": self.fr_cfg.top_k,
+                "fr_early_quality": self.fr_cfg.early_quality,
+                "fr_window_sec": self.fr_cfg.window_sec,
+                "fr_max_yaw_deg": self.fr_cfg.max_yaw_deg,
+                "fr_max_pitch_deg": self.fr_cfg.max_pitch_deg,
                 "fr_det_conf": self.fr_det_conf,
-                "fr_reverify_skip_frames": self.fr_reverify_skip_frames,
+                "fr_tracks_open": len(self._selector.windows) if self._selector is not None else 0,
                 "cache_hit": self.cache_hit,
                 "cached_frames": self.cached_frames_count,
                 "fps": self.fps,
@@ -2506,7 +2343,11 @@ class MultiStreamManager:
             except Exception:
                 pass
         self.presets = {
-            k: {"id": v["id"], "name": v["name"], "sources": [dict(s) for s in v["sources"]]}
+            k: (
+                dict(v)
+                if v.get("type") == "youtube_playlist"
+                else {"id": v["id"], "name": v["name"], "type": v.get("type", "manual"), "sources": [dict(s) for s in v.get("sources", [])]}
+            )
             for k, v in self._builtin_presets.items()
         }
         self.active_preset_id = "friends_cast"

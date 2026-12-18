@@ -1,0 +1,16 @@
+# Face recognition web service (web/). Install: pip install -r web/requirements.txt
+# Versions are the ones this service is tested with; lower bounds are the oldest known to work.
+
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9      # Form / File uploads
+python-dotenv>=1.0
+numpy>=1.26
+# One OpenCV package only: opencv-python and opencv-python-headless both install cv2 and overwrite each other.
+opencv-python>=4.8
+# GPU inference. onnxruntime-gpu 1.2x needs CUDA 12 + cuDNN 9, 1.3x needs CUDA 13 + cuDNN 9;
+# pick the one matching the host (CPU-only hosts: onnxruntime instead).
+onnxruntime-gpu>=1.20
+# Used only for ByteTrack / BoT-SORT (web/tracker.py). Pulls in torch; AGPL-3.0 (non-commercial use here).
+ultralytics>=8.3
+yt-dlp>=2025.1               # YouTube sources

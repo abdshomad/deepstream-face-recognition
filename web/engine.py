@@ -375,8 +375,7 @@ class FaceRecognitionEngine:
         _bbox, _score, lms = max(
             dets, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1])
         )
-        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-        aligned = self._align_and_preprocess(rgb, lms)
+        aligned = self.align_face(bgr_img, lms)
         feats = self._embed_aligned(session, input_name, [aligned])
         if len(feats) == 0:
             return None
@@ -1213,15 +1212,20 @@ class FaceRecognitionEngine:
             detections.append((np.array([x1, y1, x2, y2], dtype=np.float32), score, lms))
         return detections
 
-    def _align_and_preprocess(self, rgb_img: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
+    def align_face(self, bgr_img: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
+        """Align one face from a BGR frame into the recognizer's (3, 112, 112) RGB input in [-1, 1].
+
+        Warps the BGR frame and swaps channels on the 112x112 crop only, which gives the
+        same result as converting the whole frame to RGB first.
+        """
         tfm, _ = cv2.estimateAffinePartial2D(
-            landmarks.astype(np.float32), ARCFACE_REF_LANDMARKS, method=cv2.LMEDS
+            np.asarray(landmarks, dtype=np.float32), ARCFACE_REF_LANDMARKS, method=cv2.LMEDS
         )
         if tfm is None:
-            aligned = cv2.resize(rgb_img, (112, 112))
+            aligned = cv2.resize(bgr_img, (112, 112))
         else:
-            aligned = cv2.warpAffine(rgb_img, tfm, (112, 112), borderValue=(0, 0, 0))
-        inp = ((aligned.astype(np.float32) / 255.0) - 0.5) / 0.5
+            aligned = cv2.warpAffine(bgr_img, tfm, (112, 112), borderValue=(0, 0, 0))
+        inp = aligned[:, :, ::-1].astype(np.float32) / 127.5 - 1.0
         return inp.transpose(2, 0, 1)
 
     def extract_embedding(self, bgr_img: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
@@ -1278,10 +1282,6 @@ class FaceRecognitionEngine:
             round(float(np.clip(roll_deg, -90.0, 90.0)), 1),
         )
 
-    def align_face_rgb(self, rgb_img: np.ndarray, lms: np.ndarray) -> np.ndarray:
-        """Align and preprocess a single face from an RGB image into a (3, 112, 112) float32 tensor."""
-        return self._align_and_preprocess(rgb_img, lms)
-
     def extract_embeddings_from_aligned(self, aligned_crops: List[np.ndarray]) -> np.ndarray:
         """Run a single batched ONNX recognition inference on pre-aligned (3, 112, 112) face tensors."""
         with self.inference_slot():
@@ -1297,8 +1297,7 @@ class FaceRecognitionEngine:
         if not landmarks_list:
             return np.zeros((0, 512), dtype=np.float32)
 
-        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-        aligned = [self._align_and_preprocess(rgb, lms) for lms in landmarks_list]
+        aligned = [self.align_face(bgr_img, lms) for lms in landmarks_list]
         return self.extract_embeddings_from_aligned(aligned)
 
     def match_embedding(self, feat: np.ndarray, threshold: float) -> Tuple[str, float]:
@@ -1314,58 +1313,6 @@ class FaceRecognitionEngine:
         if best_sim >= threshold:
             return self.labels[best_idx], best_sim
         return "Unknown", best_sim
-
-    def match_embedding_batch(
-        self, feats: np.ndarray, threshold: float
-    ) -> Tuple[str, float, np.ndarray]:
-        with self.inference_slot():
-            return self._match_embedding_batch_impl(feats, threshold)
-
-    def _match_embedding_batch_impl(
-        self, feats: np.ndarray, threshold: float
-    ) -> Tuple[str, float, np.ndarray]:
-        """
-        Combine N normalized embeddings for the same track_id using both:
-        1) L2-normalized mean (centroid) embedding (reduces pose/blur noise)
-        2) Individual per-crop best similarity (preserves sharp frontal frames)
-        Returns: (best_name, best_sim, representative_embedding)
-        """
-        if feats is None or len(feats) == 0:
-            return "Unknown", 0.0, np.zeros(512, dtype=np.float32)
-
-        arr = np.asarray(feats, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr.reshape(1, -1)
-
-        mean_vec = np.mean(arr, axis=0).astype(np.float32)
-        mean_norm = float(np.linalg.norm(mean_vec)) + 1e-8
-        mean_feat = mean_vec / mean_norm
-
-        if len(self.labels) == 0 or self.embeddings.shape[0] == 0:
-            return "Unknown", 0.0, mean_feat
-
-        mean_name, mean_sim = self._match_embedding_impl(mean_feat, threshold)
-
-        # Score all individual crops in one matrix multiplication: (N, D) @ (D, M) -> (N, M)
-        sims_mat = arr @ self.embeddings.T
-        best_db_idxs = np.argmax(sims_mat, axis=1)
-        best_crop_sims = sims_mat[np.arange(len(arr)), best_db_idxs]
-        top_crop_i = int(np.argmax(best_crop_sims))
-        top_crop_sim = float(best_crop_sims[top_crop_i])
-        top_crop_name = self.labels[int(best_db_idxs[top_crop_i])] if top_crop_sim >= threshold else "Unknown"
-        top_crop_feat = arr[top_crop_i]
-
-        if mean_name != "Unknown":
-            if top_crop_name == mean_name:
-                return mean_name, max(mean_sim, top_crop_sim), mean_feat
-            if top_crop_name != "Unknown" and top_crop_sim > mean_sim + 0.08:
-                return top_crop_name, top_crop_sim, top_crop_feat
-            return mean_name, mean_sim, mean_feat
-
-        if top_crop_name != "Unknown":
-            return top_crop_name, top_crop_sim, top_crop_feat
-
-        return "Unknown", max(mean_sim, top_crop_sim), mean_feat
 
     def get_db_fingerprint(self) -> str:
         """Return a short deterministic hash of the current face database (labels + embeddings)."""
@@ -1626,6 +1573,7 @@ class FaceRecognitionEngine:
         sticky_identity: bool = True,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> dict:
+        from web.best_shot import BestShotSelector
         from web.tracker import FaceTracker
 
         cap = cv2.VideoCapture(source)
@@ -1643,7 +1591,8 @@ class FaceRecognitionEngine:
         tmp_path = output_path.with_suffix(".tmp.mp4")
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(tmp_path), fourcc, fps, (width, height))
-        tracker = FaceTracker(tracker_type=tracker_type, sticky_identity=sticky_identity)
+        tracker = FaceTracker(tracker_type=tracker_type)
+        selector = BestShotSelector()  # sticky_identity is accepted for API compatibility only
 
         frame_idx = 0
         total_dets = 0
@@ -1659,26 +1608,25 @@ class FaceRecognitionEngine:
                 tracked = tracker.update(dets, frame)
                 total_dets += len(tracked)
 
+                now = frame_idx / fps  # video time, so windows follow the footage
                 self.enter_inference()
                 try:
                     with self.lock:
-                        fr_needed = []
-                        resolved = {}
-                        for i, (track_id, bbox, _, lms) in enumerate(tracked):
-                            if not tracker.should_run_fr(track_id, frame_idx):
-                                resolved[i] = tracker.get_cached_identity(track_id)
-                            else:
-                                fr_needed.append((i, track_id, lms))
-
-                        if fr_needed:
-                            batch_feats = self.extract_embeddings_batch(
-                                frame, [item[2] for item in fr_needed]
-                            )
-                            for (i, track_id, _), feat in zip(fr_needed, batch_feats):
-                                raw_name, raw_sim = self.match_embedding(feat, threshold)
-                                resolved[i] = tracker.record_fr_result(
-                                    track_id, frame_idx, raw_name, raw_sim
-                                )
+                        tracked = [t for t in tracked if t[0] is not None]
+                        faces_in = [
+                            (int(tid), bbox, det, lms, self.estimate_head_pose(lms))
+                            for tid, bbox, det, lms in tracked
+                        ]
+                        views, finals = selector.step(
+                            now, frame, faces_in, self.align_face, self.extract_embeddings_from_aligned,
+                            lambda feat: self._match_embedding_impl(feat, threshold),
+                        )
+                        for win, reason in finals:
+                            selector.close(win, reason, now)
+                        resolved = {
+                            i: ((w.name or "Unknown") if w.evaluated else "Unknown", w.sim, False)
+                            for i, (w, _q) in enumerate(views)
+                        }
 
                         for i, (track_id, bbox, _, lms) in enumerate(tracked):
                             name, sim, sticky_held = resolved[i]
@@ -1750,5 +1698,5 @@ class FaceRecognitionEngine:
             "frames_processed": frame_idx,
             "total_detections": total_dets,
             "matched_people": sorted(matched_names),
-            **tracker.get_fr_stats(),
+            **selector.stats(),
         }
