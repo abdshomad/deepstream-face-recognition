@@ -1,5 +1,8 @@
+import ctypes
 import hashlib
+import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,11 +20,16 @@ import onnxruntime as ort
 
 from web.recognizers import (
     RECOGNIZERS,
+    detector_dir,
+    download_adaface_ir101,
     download_glintr100,
+    download_scrfd_10g,
     gallery_path,
     legacy_gallery_path,
     onnx_path,
 )
+
+log = logging.getLogger(__name__)
 
 ARCFACE_REF_LANDMARKS = np.array(
     [
@@ -34,19 +42,96 @@ ARCFACE_REF_LANDMARKS = np.array(
     dtype=np.float32,
 )
 
+STANDARD_ARCFACE_REF_LANDMARKS = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return max(lo, min(hi, float(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
+def _preload_tensorrt_libs() -> bool:
+    """Preload TensorRT 10.x shared libraries from tensorrt_libs into global symbol space."""
+    spec = importlib.util.find_spec("tensorrt_libs")
+    if spec is None or not spec.submodule_search_locations:
+        return False
+    lib_dir = Path(next(iter(spec.submodule_search_locations)))
+    if not lib_dir.is_dir():
+        return False
+    loaded = False
+    for name in (
+        "libnvinfer_builder_resource.so.10",
+        "libnvinfer.so.10",
+        "libnvinfer_plugin.so.10",
+        "libnvonnxparser.so.10",
+    ):
+        cand = lib_dir / name
+        if not cand.exists():
+            matches = sorted(lib_dir.glob(f"{name}*"))
+            cand = matches[0] if matches else cand
+        if cand.exists():
+            try:
+                ctypes.CDLL(str(cand), mode=ctypes.RTLD_GLOBAL)
+                if "libnvinfer.so" in name:
+                    loaded = True
+            except OSError:
+                pass
+    return loaded
+
 
 class FaceRecognitionEngine:
     def __init__(self, project_root: Path):
         self.root = project_root
-        self.det_path = (
-            self.root / "samples" / "models" / "Primary_Detector" / "yolov7-tiny41-nms.onnx"
-        )
+        det_root = detector_dir(self.root)
+        self.detector_type = os.getenv("FR_DETECTOR", "scrfd").strip().lower()
+        self._yolov7_path = det_root / "yolov7-tiny41-nms.onnx"
+        self._scrfd_path = det_root / "det_10g.onnx"
+        if self.detector_type == "scrfd" and self._scrfd_path.exists():
+            self.det_path = self._scrfd_path
+            self.active_detector = "scrfd_10g"
+        else:
+            self.det_path = self._yolov7_path
+            self.active_detector = "yolov7"
+
+        self.use_trt_fp16 = _env_bool("FR_USE_TRT_FP16", True)
+        self.trt_cache_dir = self.root / os.getenv("FR_TRT_CACHE_DIR", "outputs/trt_cache")
+        self.flip_tta = _env_bool("FR_FLIP_TTA", True)
+        self.match_margin = _env_float("FR_MATCH_MARGIN", 0.05, 0.0, 0.5)
+        self.multi_template_mode = os.getenv("FR_MULTI_TEMPLATE_MODE", "max").strip().lower()
+        if self.multi_template_mode not in ("max", "top2_mean"):
+            self.multi_template_mode = "max"
+        self.asnorm_enabled = _env_bool("FR_ASNORM_ENABLED", True)
+        self.asnorm_topk = _env_int("FR_ASNORM_TOPK", 20, 5, 200)
+
         self.recognizer_cfg_path = self.root / "outputs" / "recognizer.json"
         self.recognizer_id = "webface_r50"
-        self.thresholds: Dict[str, float] = {
-            "webface_r50": 0.40,
-            "glintr100": 0.40,
-        }
+        default_thresh = _env_float("SIMILARITY_THRESHOLD", 0.40, 0.0, 1.0)
+        self.thresholds: Dict[str, float] = {k: default_thresh for k in RECOGNIZERS}
         self.legacy_gallery_copied = False
         self.legacy_candidates_copied = False
         self.startup_note = ""
@@ -86,32 +171,109 @@ class FaceRecognitionEngine:
         self.active_provider = "CPU"
         self.providers = ort.get_available_providers()
         self._sess_opts: Optional[ort.SessionOptions] = None
+        self._cuda_providers: list = []
         self._ort_providers: list = []
+        self._trt_libs_loaded = False
+        self._scrfd_anchor_cache: Dict[Tuple[int, int, int], np.ndarray] = {}
         self._load_models()
 
         self.embeddings = np.zeros((0, 512), dtype=np.float32)
         self.labels: List[str] = []
         self.metadata: Dict[str, dict] = {}
         self.poi_libraries: Dict[str, dict] = {}
+        self._person_names: List[str] = []
+        self._person_indices: List[np.ndarray] = []
+        self._label_to_pid = np.zeros((0,), dtype=np.int32)
+        self._asnorm_enroll_mu = np.zeros((0,), dtype=np.float32)
+        self._asnorm_enroll_std = np.ones((0,), dtype=np.float32)
+        self._asnorm_mu_ref = 0.0
+        self._asnorm_std_ref = 0.1
+        self._asnorm_ready = False
         self._load_db()
         self._load_poi_libraries()
 
+    def _open_ort_session(
+        self,
+        onnx_file: Path,
+        cache_tag: str,
+        warmup_shape: tuple,
+        dynamic_batch: bool = False,
+    ) -> ort.InferenceSession:
+        """Open an ORT session preferring TensorRT FP16 -> CUDA -> CPU without silent CPU fallback."""
+        cuda_providers = self._cuda_providers
+        if self.use_trt_fp16 and self._trt_libs_loaded and "TensorrtExecutionProvider" in self.providers:
+            cache_dir = self.trt_cache_dir / cache_tag
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            trt_opts: Dict[str, object] = {
+                "trt_fp16_enable": True,
+                "trt_engine_cache_enable": True,
+                "trt_engine_cache_path": str(cache_dir),
+                "trt_timing_cache_enable": True,
+                "trt_timing_cache_path": str(self.trt_cache_dir),
+            }
+            if dynamic_batch:
+                probe = ort.InferenceSession(
+                    str(onnx_file), sess_options=self._sess_opts, providers=["CPUExecutionProvider"]
+                )
+                inp_meta = probe.get_inputs()[0]
+                in_name = inp_meta.name
+                bdim = inp_meta.shape[0] if inp_meta.shape else 1
+                del probe
+                if not isinstance(bdim, int):
+                    _, c, h, w = warmup_shape
+                    trt_opts["trt_profile_min_shapes"] = f"{in_name}:1x{c}x{h}x{w}"
+                    trt_opts["trt_profile_opt_shapes"] = f"{in_name}:10x{c}x{h}x{w}"
+                    trt_opts["trt_profile_max_shapes"] = f"{in_name}:32x{c}x{h}x{w}"
+            trt_providers = [("TensorrtExecutionProvider", trt_opts)] + list(cuda_providers)
+            try:
+                sess = ort.InferenceSession(
+                    str(onnx_file), sess_options=self._sess_opts, providers=trt_providers
+                )
+                if "TensorrtExecutionProvider" in sess.get_providers():
+                    in_name = sess.get_inputs()[0].name
+                    sess.run(None, {in_name: np.zeros(warmup_shape, dtype=np.float32)})
+                    return sess
+            except Exception as exc:
+                log.warning("TensorRT FP16 init failed for %s (%s); falling back to CUDA", onnx_file.name, exc)
+
+        sess = ort.InferenceSession(
+            str(onnx_file), sess_options=self._sess_opts, providers=cuda_providers
+        )
+        try:
+            in_name = sess.get_inputs()[0].name
+            sess.run(None, {in_name: np.zeros(warmup_shape, dtype=np.float32)})
+        except Exception:
+            pass
+        return sess
+
+    def _update_active_provider(self):
+        det_p = self.det_sess.get_providers() if self.det_sess is not None else []
+        rec_p = self.rec_sess.get_providers() if self.rec_sess is not None else []
+        if "TensorrtExecutionProvider" in det_p or "TensorrtExecutionProvider" in rec_p:
+            self.active_provider = "TensorRT FP16"
+        elif "CUDAExecutionProvider" in det_p or "CUDAExecutionProvider" in rec_p:
+            self.active_provider = "CUDA GPU"
+        else:
+            self.active_provider = "CPU"
+
     def _load_models(self):
-        # Allow onnxruntime-gpu to discover CUDA/cuDNN shared libs bundled with PyTorch/system
+        # Allow onnxruntime-gpu to discover CUDA/cuDNN and TensorRT shared libs
         if hasattr(ort, "preload_dlls"):
             try:
                 ort.preload_dlls(cuda=True, cudnn=True)
             except Exception:
                 pass
+        if self.use_trt_fp16:
+            self._trt_libs_loaded = _preload_tensorrt_libs()
         self.providers = ort.get_available_providers()
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self._sess_opts = sess_opts
 
-        preferred = []
+        cuda_preferred = []
         if "CUDAExecutionProvider" in self.providers:
-            preferred.append(
+            cuda_preferred.append(
                 (
                     "CUDAExecutionProvider",
                     {
@@ -120,32 +282,24 @@ class FaceRecognitionEngine:
                     },
                 )
             )
-        preferred.append("CPUExecutionProvider")
-        self._ort_providers = preferred
+        cuda_preferred.append("CPUExecutionProvider")
+        self._cuda_providers = cuda_preferred
+        self._ort_providers = cuda_preferred
 
         if self.det_path.exists():
-            self.det_sess = ort.InferenceSession(
-                str(self.det_path), sess_options=sess_opts, providers=preferred
+            self.det_sess = self._open_ort_session(
+                self.det_path,
+                cache_tag=f"det_{self.active_detector}",
+                warmup_shape=(1, 3, 640, 640),
+                dynamic_batch=False,
             )
             self.det_input_name = self.det_sess.get_inputs()[0].name
         if self.rec_path.exists():
-            self.rec_sess, self.rec_input_name = self._open_rec_session(self.rec_path)
+            self.rec_sess, self.rec_input_name = self._open_rec_session(
+                self.rec_path, model_id=self.recognizer_id
+            )
 
-        if self.det_sess is not None and "CUDAExecutionProvider" in self.det_sess.get_providers():
-            self.active_provider = "CUDA GPU"
-        else:
-            self.active_provider = "CPU"
-
-        # Warm up both sessions so CUDA kernels are initialized before first request
-        try:
-            if self.det_sess is not None:
-                dummy_det = np.zeros((1, 3, 640, 640), dtype=np.float32)
-                self.det_sess.run(None, {self.det_input_name: dummy_det})
-            if self.rec_sess is not None:
-                dummy_rec = np.zeros((1, 3, 112, 112), dtype=np.float32)
-                self.rec_sess.run(None, {self.rec_input_name: dummy_rec})
-        except Exception:
-            pass
+        self._update_active_provider()
 
     def is_ready(self) -> bool:
         return self.det_sess is not None and self.rec_sess is not None
@@ -163,7 +317,7 @@ class FaceRecognitionEngine:
 
     def _load_recognizer_cfg(self):
         default = self._clamp_threshold(float(os.getenv("SIMILARITY_THRESHOLD", "0.40")))
-        self.thresholds = {"webface_r50": default, "glintr100": default}
+        self.thresholds = {key: default for key in RECOGNIZERS}
         if not self.recognizer_cfg_path.exists():
             return
         try:
@@ -269,16 +423,15 @@ class FaceRecognitionEngine:
             self._infer_paused = False
             self._infer_cv.notify_all()
 
-    def _open_rec_session(self, path: Path) -> Tuple[ort.InferenceSession, str]:
-        session = ort.InferenceSession(
-            str(path), sess_options=self._sess_opts, providers=self._ort_providers
+    def _open_rec_session(self, path: Path, model_id: Optional[str] = None) -> Tuple[ort.InferenceSession, str]:
+        tag = f"rec_{model_id or path.stem}"
+        session = self._open_ort_session(
+            path,
+            cache_tag=tag,
+            warmup_shape=(1, 3, 112, 112),
+            dynamic_batch=True,
         )
         input_name = session.get_inputs()[0].name
-        try:
-            dummy = np.zeros((1, 3, 112, 112), dtype=np.float32)
-            session.run(None, {input_name: dummy})
-        except Exception:
-            pass
         return session, input_name
 
     def _set_switch(self, **fields):
@@ -365,21 +518,89 @@ class FaceRecognitionEngine:
         session: ort.InferenceSession,
         input_name: str,
         bgr_img: np.ndarray,
+        model_id: Optional[str] = None,
     ) -> Optional[np.ndarray]:
         """Embed the largest face using a session that is not yet active."""
         if bgr_img is None or bgr_img.size == 0:
             return None
-        dets = self._detect_faces_impl(bgr_img, conf_thresh=0.2)
+        target_img = bgr_img
+        dets = self._detect_faces_impl(target_img, conf_thresh=0.2)
+        if not dets:
+            # Saved captures and thumbnails often fill the frame; add border padding for SCRFD/YOLO
+            h, w = bgr_img.shape[:2]
+            pad = max(h, w)
+            padded = cv2.copyMakeBorder(
+                bgr_img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(114, 114, 114)
+            )
+            dets = self._detect_faces_impl(padded, conf_thresh=0.10)
+            if dets:
+                target_img = padded
         if not dets:
             return None
         _bbox, _score, lms = max(
             dets, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1])
         )
-        aligned = self.align_face(bgr_img, lms)
+        aligned = self.align_face(target_img, lms, model_id=model_id)
         feats = self._embed_aligned(session, input_name, [aligned])
         if len(feats) == 0:
             return None
         return feats[0]
+
+    def _run_rec_batch(
+        self,
+        session: ort.InferenceSession,
+        input_name: str,
+        batch: np.ndarray,
+    ) -> np.ndarray:
+        """Execute recognition ONNX session while respecting static or profiled batch limits."""
+        if len(batch) == 0:
+            return np.zeros((0, 512), dtype=np.float32)
+        try:
+            bdim = session.get_inputs()[0].shape[0]
+        except Exception:
+            bdim = None
+        if isinstance(bdim, int) and bdim == 1 and len(batch) > 1:
+            outs = [session.run(None, {input_name: batch[i:i + 1]})[0] for i in range(len(batch))]
+            return np.concatenate(outs, axis=0).astype(np.float32)
+        max_chunk = 32
+        if len(batch) > max_chunk:
+            outs = [
+                session.run(None, {input_name: batch[i:i + max_chunk]})[0]
+                for i in range(0, len(batch), max_chunk)
+            ]
+            return np.concatenate(outs, axis=0).astype(np.float32)
+        return session.run(None, {input_name: batch})[0].astype(np.float32)
+
+    def _embed_aligned_with_norms(
+        self,
+        session: ort.InferenceSession,
+        input_name: str,
+        aligned_crops: List[np.ndarray],
+        flip_tta: Optional[bool] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Run batched recognition inference with optional Horizontal Flip-TTA, returning (unit_feats, pre_norms)."""
+        if not aligned_crops:
+            return np.zeros((0, 512), dtype=np.float32), np.zeros((0,), dtype=np.float32)
+        use_tta = self.flip_tta if flip_tta is None else bool(flip_tta)
+        orig = np.stack(aligned_crops, axis=0).astype(np.float32)
+        if use_tta:
+            n = len(orig)
+            flipped = orig[:, :, :, ::-1].copy()
+            raw = self._run_rec_batch(session, input_name, np.concatenate([orig, flipped], axis=0))
+            raw_orig, raw_flip = raw[:n], raw[n:]
+            norms = (
+                0.5
+                * (
+                    np.linalg.norm(raw_orig, axis=1) + np.linalg.norm(raw_flip, axis=1)
+                )
+            ).astype(np.float32)
+            fused = raw_orig + raw_flip
+            feats = fused / (np.linalg.norm(fused, axis=1, keepdims=True) + 1e-8)
+            return feats.astype(np.float32), norms
+        raw = self._run_rec_batch(session, input_name, orig)
+        norms = np.linalg.norm(raw, axis=1).astype(np.float32)
+        feats = raw / (norms[:, None] + 1e-8)
+        return feats.astype(np.float32), norms
 
     def _embed_aligned(
         self,
@@ -387,12 +608,8 @@ class FaceRecognitionEngine:
         input_name: str,
         aligned_crops: List[np.ndarray],
     ) -> np.ndarray:
-        if not aligned_crops:
-            return np.zeros((0, 512), dtype=np.float32)
-        batch = np.stack(aligned_crops, axis=0).astype(np.float32)
-        feats = session.run(None, {input_name: batch})[0].astype(np.float32)
-        norms = np.linalg.norm(feats, axis=1, keepdims=True) + 1e-8
-        return feats / norms
+        feats, _norms = self._embed_aligned_with_norms(session, input_name, aligned_crops)
+        return feats
 
     def prepare_recognizer(self, model_id: str) -> dict:
         """Download weights if needed and build the gallery file. Does not activate."""
@@ -400,18 +617,22 @@ class FaceRecognitionEngine:
         weights = onnx_path(self.root, model_id)
         if model_id == "glintr100" and not (weights.exists() and weights.stat().st_size > 1_000_000):
             download_glintr100(weights, progress=lambda msg: self._set_switch(phase=msg))
+        elif model_id == "adaface_ir101" and not (weights.exists() and weights.stat().st_size > 1_000_000):
+            download_adaface_ir101(weights, progress=lambda msg: self._set_switch(phase=msg))
         if not weights.exists():
             raise FileNotFoundError(f"Missing recognizer weights: {weights.name}")
 
         self._set_switch(phase=f"Loading {spec['label']}")
-        session, input_name = self._open_rec_session(weights)
+        session, input_name = self._open_rec_session(weights, model_id=model_id)
         dest = gallery_path(self.root, model_id)
         skipped: List[str] = []
         if dest.exists():
             self._set_switch(phase=f"Loading saved {spec['label']} gallery")
             embeddings, labels = self._read_gallery(dest)
         else:
-            embeddings, labels, skipped = self._rebuild_gallery(session, input_name, dest)
+            embeddings, labels, skipped = self._rebuild_gallery(
+                session, input_name, dest, model_id=model_id
+            )
         self._set_switch(skipped=skipped)
         return {
             "model_id": model_id,
@@ -428,6 +649,7 @@ class FaceRecognitionEngine:
         session: ort.InferenceSession,
         input_name: str,
         dest: Path,
+        model_id: Optional[str] = None,
     ) -> Tuple[np.ndarray, List[str], List[str]]:
         jobs = self._enroll_photo_jobs()
         self._set_switch(phase="Re-embedding enroll photos", photos_total=len(jobs), photos_done=0)
@@ -440,7 +662,7 @@ class FaceRecognitionEngine:
             if image is None:
                 skipped.append(f"{path.name}: unreadable image")
                 continue
-            vec = self.embed_largest_face(session, input_name, image)
+            vec = self.embed_largest_face(session, input_name, image, model_id=model_id)
             if vec is None:
                 skipped.append(f"{path.name}: no face detected")
                 continue
@@ -464,10 +686,8 @@ class FaceRecognitionEngine:
             self.db_path = gallery_path(self.root, model_id)
             self.embeddings = prepared["embeddings"]
             self.labels = list(prepared["labels"])
-            if self.rec_sess is not None and "CUDAExecutionProvider" in self.rec_sess.get_providers():
-                self.active_provider = "CUDA GPU"
-            elif self.det_sess is not None and "CUDAExecutionProvider" in self.det_sess.get_providers():
-                self.active_provider = "CUDA GPU"
+            self._rebuild_gallery_index()
+            self._update_active_provider()
             self.labels_path.write_text("\n".join(self.labels) + ("\n" if self.labels else ""))
             self._save_recognizer_cfg()
         self._set_switch(phase=f"{RECOGNIZERS[model_id]['label']} is active", error="")
@@ -560,6 +780,7 @@ class FaceRecognitionEngine:
                 changed = True
         if changed:
             self._save_meta()
+        self._rebuild_gallery_index()
 
     def _save_meta(self):
         self.meta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -573,6 +794,7 @@ class FaceRecognitionEngine:
             labels=np.array(self.labels, dtype=str),
         )
         self.labels_path.write_text("\n".join(self.labels) + ("\n" if self.labels else ""))
+        self._rebuild_gallery_index()
         self._save_meta()
 
     def _load_poi_libraries(self):
@@ -766,6 +988,7 @@ class FaceRecognitionEngine:
             self.embeddings = np.zeros((0, 512), dtype=np.float32)
             self.labels = []
             self.metadata = {}
+            self._rebuild_gallery_index()
             for model_id in RECOGNIZERS:
                 path = gallery_path(self.root, model_id)
                 if path.exists():
@@ -819,7 +1042,13 @@ class FaceRecognitionEngine:
     def _embed_as_face_crop(self, img: np.ndarray) -> np.ndarray:
         """Embed a thumbnail that is already a face crop, using a standard 5-point layout."""
         height, width = img.shape[:2]
-        landmarks = ARCFACE_REF_LANDMARKS.copy()
+        spec = RECOGNIZERS.get(self.recognizer_id, {})
+        base_ref = (
+            STANDARD_ARCFACE_REF_LANDMARKS
+            if spec.get("align_template") == "standard"
+            else ARCFACE_REF_LANDMARKS
+        )
+        landmarks = base_ref.copy()
         landmarks[:, 0] *= width / 112.0
         landmarks[:, 1] *= height / 112.0
         return self.extract_embedding(img, landmarks)
@@ -1177,6 +1406,134 @@ class FaceRecognitionEngine:
     ) -> List[Tuple[np.ndarray, float, np.ndarray]]:
         if self.det_sess is None:
             raise RuntimeError("Detector ONNX model is not loaded")
+        if self.active_detector == "scrfd_10g":
+            return self._detect_faces_scrfd(bgr_img, conf_thresh)
+        return self._detect_faces_yolov7(bgr_img, conf_thresh)
+
+    @staticmethod
+    def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.40) -> List[int]:
+        if len(boxes) == 0:
+            return []
+        x1 = boxes[:, 0]
+        y1 = boxes[:, 1]
+        x2 = boxes[:, 2]
+        y2 = boxes[:, 3]
+        areas = np.maximum(0.0, x2 - x1 + 1.0) * np.maximum(0.0, y2 - y1 + 1.0)
+        order = scores.argsort()[::-1]
+        keep: List[int] = []
+        while order.size > 0:
+            i = int(order[0])
+            keep.append(i)
+            if order.size == 1:
+                break
+            xx1 = np.maximum(x1[i], x1[order[1:]])
+            yy1 = np.maximum(y1[i], y1[order[1:]])
+            xx2 = np.minimum(x2[i], x2[order[1:]])
+            yy2 = np.minimum(y2[i], y2[order[1:]])
+            inter = np.maximum(0.0, xx2 - xx1 + 1.0) * np.maximum(0.0, yy2 - yy1 + 1.0)
+            ovr = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
+            inds = np.where(ovr <= iou_thresh)[0]
+            order = order[inds + 1]
+        return keep
+
+    def _detect_faces_scrfd(
+        self, bgr_img: np.ndarray, conf_thresh: float = 0.25, input_size: int = 640
+    ) -> List[Tuple[np.ndarray, float, np.ndarray]]:
+        h, w = bgr_img.shape[:2]
+        if h <= 0 or w <= 0:
+            return []
+        scale = min(float(input_size) / h, float(input_size) / w)
+        nh, nw = max(1, int(round(h * scale))), max(1, int(round(w * scale)))
+        resized = cv2.resize(bgr_img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        padded = np.zeros((input_size, input_size, 3), dtype=np.uint8)
+        padded[:nh, :nw, :] = resized
+
+        blob = cv2.dnn.blobFromImage(
+            padded,
+            scalefactor=1.0 / 128.0,
+            size=(input_size, input_size),
+            mean=(127.5, 127.5, 127.5),
+            swapRB=True,
+        )
+        outputs = self.det_sess.run(None, {self.det_input_name: blob})
+
+        strides = (8, 16, 32)
+        fmc = len(strides)
+        num_anchors = 2
+        scores_list = []
+        bboxes_list = []
+        kps_list = []
+
+        for idx, stride in enumerate(strides):
+            scores = outputs[idx].reshape(-1)
+            bbox_preds = outputs[idx + fmc].reshape(-1, 4) * stride
+            kps_preds = outputs[idx + fmc * 2].reshape(-1, 10) * stride
+
+            pos = np.where(scores >= conf_thresh)[0]
+            if pos.size == 0:
+                continue
+
+            fh = input_size // stride
+            fw = input_size // stride
+            cache_key = (fh, fw, stride)
+            anchor_centers = self._scrfd_anchor_cache.get(cache_key)
+            if anchor_centers is None:
+                ac = np.stack(np.mgrid[:fh, :fw][::-1], axis=-1).astype(np.float32)
+                ac = (ac * stride).reshape((-1, 2))
+                anchor_centers = np.stack([ac] * num_anchors, axis=1).reshape((-1, 2))
+                if len(self._scrfd_anchor_cache) < 64:
+                    self._scrfd_anchor_cache[cache_key] = anchor_centers
+
+            ac_pos = anchor_centers[pos]
+            bp_pos = bbox_preds[pos]
+            kp_pos = kps_preds[pos]
+
+            x1 = (ac_pos[:, 0] - bp_pos[:, 0]) / scale
+            y1 = (ac_pos[:, 1] - bp_pos[:, 1]) / scale
+            x2 = (ac_pos[:, 0] + bp_pos[:, 2]) / scale
+            y2 = (ac_pos[:, 1] + bp_pos[:, 3]) / scale
+            boxes = np.stack([x1, y1, x2, y2], axis=-1).astype(np.float32)
+
+            kps = np.empty((len(pos), 5, 2), dtype=np.float32)
+            for k in range(5):
+                kps[:, k, 0] = (ac_pos[:, 0] + kp_pos[:, 2 * k]) / scale
+                kps[:, k, 1] = (ac_pos[:, 1] + kp_pos[:, 2 * k + 1]) / scale
+
+            scores_list.append(scores[pos].astype(np.float32))
+            bboxes_list.append(boxes)
+            kps_list.append(kps)
+
+        if not scores_list:
+            return []
+
+        all_scores = np.concatenate(scores_list, axis=0)
+        all_boxes = np.concatenate(bboxes_list, axis=0)
+        all_kps = np.concatenate(kps_list, axis=0)
+
+        keep = self._nms_boxes(all_boxes, all_scores, iou_thresh=0.40)
+        detections: List[Tuple[np.ndarray, float, np.ndarray]] = []
+        fw_lim, fh_lim = float(w), float(h)
+        for i in keep:
+            bx1 = max(0.0, min(fw_lim, float(all_boxes[i, 0])))
+            by1 = max(0.0, min(fh_lim, float(all_boxes[i, 1])))
+            bx2 = max(0.0, min(fw_lim, float(all_boxes[i, 2])))
+            by2 = max(0.0, min(fh_lim, float(all_boxes[i, 3])))
+            if bx2 <= bx1 + 4.0 or by2 <= by1 + 4.0:
+                continue
+            detections.append(
+                (
+                    np.array([bx1, by1, bx2, by2], dtype=np.float32),
+                    float(all_scores[i]),
+                    all_kps[i],
+                )
+            )
+        return detections
+
+    def _detect_faces_yolov7(
+        self, bgr_img: np.ndarray, conf_thresh: float = 0.25
+    ) -> List[Tuple[np.ndarray, float, np.ndarray]]:
+        if self.det_sess is None:
+            raise RuntimeError("Detector ONNX model is not loaded")
 
         rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
@@ -1212,20 +1569,32 @@ class FaceRecognitionEngine:
             detections.append((np.array([x1, y1, x2, y2], dtype=np.float32), score, lms))
         return detections
 
-    def align_face(self, bgr_img: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
-        """Align one face from a BGR frame into the recognizer's (3, 112, 112) RGB input in [-1, 1].
+    def align_face(
+        self, bgr_img: np.ndarray, landmarks: np.ndarray, model_id: Optional[str] = None
+    ) -> np.ndarray:
+        """Align one face from a BGR frame into the recognizer's (3, 112, 112) tensor in [-1, 1].
 
-        Warps the BGR frame and swaps channels on the 112x112 crop only, which gives the
-        same result as converting the whole frame to RGB first.
+        Respects the recognizer's expected alignment template (centered standard vs legacy)
+        and channel ordering (BGR for AdaFace, RGB for WebFace/Glint).
         """
+        spec = RECOGNIZERS.get(model_id or self.recognizer_id, {})
+        ref = (
+            STANDARD_ARCFACE_REF_LANDMARKS
+            if spec.get("align_template") == "standard"
+            else ARCFACE_REF_LANDMARKS
+        )
         tfm, _ = cv2.estimateAffinePartial2D(
-            np.asarray(landmarks, dtype=np.float32), ARCFACE_REF_LANDMARKS, method=cv2.LMEDS
+            np.asarray(landmarks, dtype=np.float32), ref, method=cv2.LMEDS
         )
         if tfm is None:
             aligned = cv2.resize(bgr_img, (112, 112))
         else:
             aligned = cv2.warpAffine(bgr_img, tfm, (112, 112), borderValue=(0, 0, 0))
-        inp = aligned[:, :, ::-1].astype(np.float32) / 127.5 - 1.0
+        if spec.get("color_order", "rgb") == "bgr":
+            arr = aligned
+        else:
+            arr = aligned[:, :, ::-1]
+        inp = arr.astype(np.float32) / 127.5 - 1.0
         return inp.transpose(2, 0, 1)
 
     def extract_embedding(self, bgr_img: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
@@ -1282,12 +1651,25 @@ class FaceRecognitionEngine:
             round(float(np.clip(roll_deg, -90.0, 90.0)), 1),
         )
 
-    def extract_embeddings_from_aligned(self, aligned_crops: List[np.ndarray]) -> np.ndarray:
-        """Run a single batched ONNX recognition inference on pre-aligned (3, 112, 112) face tensors."""
+    def extract_embeddings_with_norms(
+        self, aligned_crops: List[np.ndarray]
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Run batched recognition inference with Flip-TTA, returning (unit_feats, pre_norms or None)."""
         with self.inference_slot():
             if self.rec_sess is None:
                 raise RuntimeError("Recognition ONNX model is not loaded")
-            return self._embed_aligned(self.rec_sess, self.rec_input_name, aligned_crops)
+            feats, norms = self._embed_aligned_with_norms(
+                self.rec_sess, self.rec_input_name, aligned_crops
+            )
+            spec = RECOGNIZERS.get(self.recognizer_id, {})
+            if spec.get("norm_quality") and len(norms) > 0 and float(np.max(norms)) > 1.5:
+                return feats, norms
+            return feats, None
+
+    def extract_embeddings_from_aligned(self, aligned_crops: List[np.ndarray]) -> np.ndarray:
+        """Run a single batched ONNX recognition inference on pre-aligned (3, 112, 112) face tensors."""
+        feats, _norms = self.extract_embeddings_with_norms(aligned_crops)
+        return feats
 
     def extract_embeddings_batch(
         self, bgr_img: np.ndarray, landmarks_list: List[np.ndarray]
@@ -1300,6 +1682,116 @@ class FaceRecognitionEngine:
         aligned = [self.align_face(bgr_img, lms) for lms in landmarks_list]
         return self.extract_embeddings_from_aligned(aligned)
 
+    def _rebuild_gallery_index(self) -> None:
+        """Build per-person index maps and symmetric AS-Norm enrollment cohort statistics."""
+        self._person_names = []
+        self._person_indices = []
+        self._label_to_pid = np.zeros((0,), dtype=np.int32)
+        self._asnorm_enroll_mu = np.zeros((0,), dtype=np.float32)
+        self._asnorm_enroll_std = np.ones((0,), dtype=np.float32)
+        self._asnorm_mu_ref = 0.0
+        self._asnorm_std_ref = 0.1
+        self._asnorm_ready = False
+
+        n_vecs = int(self.embeddings.shape[0]) if self.embeddings is not None else 0
+        if n_vecs == 0 or not self.labels or len(self.labels) != n_vecs:
+            return
+
+        # Normalize stored gallery vectors defensively so cosine dot products are exact
+        norms = np.linalg.norm(self.embeddings, axis=1, keepdims=True)
+        if np.any(np.abs(norms - 1.0) > 1e-3):
+            self.embeddings = (self.embeddings / (norms + 1e-8)).astype(np.float32)
+
+        pid_by_name: Dict[str, int] = {}
+        grouped: List[List[int]] = []
+        row_pids = np.empty((n_vecs,), dtype=np.int32)
+        for row_idx, name in enumerate(self.labels):
+            pid = pid_by_name.get(name)
+            if pid is None:
+                pid = len(self._person_names)
+                pid_by_name[name] = pid
+                self._person_names.append(name)
+                grouped.append([])
+            grouped[pid].append(row_idx)
+            row_pids[row_idx] = pid
+
+        self._person_indices = [np.asarray(idxs, dtype=np.int32) for idxs in grouped]
+        self._label_to_pid = row_pids
+
+        n_people = len(self._person_names)
+        if n_people < 10 or n_vecs < 15:
+            return
+
+        gram = self.embeddings @ self.embeddings.T
+        enroll_mu = np.zeros((n_vecs,), dtype=np.float32)
+        enroll_std = np.ones((n_vecs,), dtype=np.float32)
+        k_top = min(self.asnorm_topk, n_vecs - 1)
+        for i in range(n_vecs):
+            imp_sims = gram[i, row_pids != row_pids[i]]
+            if imp_sims.size == 0:
+                continue
+            k = min(k_top, imp_sims.size)
+            if k < imp_sims.size:
+                top_imp = np.partition(imp_sims, -k)[-k:]
+            else:
+                top_imp = imp_sims
+            enroll_mu[i] = float(np.mean(top_imp))
+            enroll_std[i] = max(0.04, float(np.std(top_imp)))
+
+        self._asnorm_enroll_mu = enroll_mu
+        self._asnorm_enroll_std = enroll_std
+        self._asnorm_mu_ref = float(np.median(enroll_mu))
+        self._asnorm_std_ref = max(0.04, float(np.median(enroll_std)))
+        self._asnorm_ready = True
+
+    def _score_people_locked(self, feat: np.ndarray) -> List[Tuple[str, float]]:
+        """Score every enrolled person via multi-template aggregation and optional calibrated AS-Norm."""
+        if not self._person_names or self.embeddings.shape[0] == 0:
+            return []
+        q = np.asarray(feat, dtype=np.float32).reshape(-1)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm > 1e-8 and abs(q_norm - 1.0) > 1e-3:
+            q = q / q_norm
+        raw_sims = self.embeddings @ q
+
+        if self.asnorm_enabled and self._asnorm_ready:
+            # Identify provisional top-1 person so genuine matches do not skew probe imposter stats
+            best_raw_pid = 0
+            best_raw_score = -2.0
+            for pid, idxs in enumerate(self._person_indices):
+                sc = float(np.max(raw_sims[idxs]))
+                if sc > best_raw_score:
+                    best_raw_score = sc
+                    best_raw_pid = pid
+
+            imp_probe = raw_sims[self._label_to_pid != best_raw_pid]
+            if imp_probe.size > 0:
+                k = min(self.asnorm_topk, imp_probe.size)
+                top_probe = np.partition(imp_probe, -k)[-k:] if k < imp_probe.size else imp_probe
+                probe_mu = float(np.mean(top_probe))
+                probe_std = max(0.04, float(np.std(top_probe)))
+                z_probe = (raw_sims - probe_mu) / probe_std
+                z_enroll = (raw_sims - self._asnorm_enroll_mu) / self._asnorm_enroll_std
+                z_sym = 0.5 * (z_probe + z_enroll)
+                scores = np.clip(self._asnorm_mu_ref + self._asnorm_std_ref * z_sym, -1.0, 1.0)
+            else:
+                scores = raw_sims
+        else:
+            scores = raw_sims
+
+        ranked: List[Tuple[str, float]] = []
+        top2 = self.multi_template_mode == "top2_mean"
+        for pid, idxs in enumerate(self._person_indices):
+            pscores = scores[idxs]
+            if top2 and pscores.size >= 2:
+                top_vals = np.partition(pscores, -2)[-2:]
+                person_score = float(np.mean(top_vals))
+            else:
+                person_score = float(np.max(pscores))
+            ranked.append((self._person_names[pid], person_score))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        return ranked
+
     def match_embedding(self, feat: np.ndarray, threshold: float) -> Tuple[str, float]:
         with self.inference_slot():
             return self._match_embedding_impl(feat, threshold)
@@ -1307,18 +1799,32 @@ class FaceRecognitionEngine:
     def _match_embedding_impl(self, feat: np.ndarray, threshold: float) -> Tuple[str, float]:
         if len(self.labels) == 0 or self.embeddings.shape[0] == 0:
             return "Unknown", 0.0
-        sims = self.embeddings @ feat
-        best_idx = int(np.argmax(sims))
-        best_sim = float(sims[best_idx])
-        if best_sim >= threshold:
-            return self.labels[best_idx], best_sim
-        return "Unknown", best_sim
+        if not self._person_names or len(self._label_to_pid) != self.embeddings.shape[0]:
+            self._rebuild_gallery_index()
+        ranked = self._score_people_locked(feat)
+        if not ranked:
+            return "Unknown", 0.0
+        best_name, best_sim = ranked[0]
+        if best_sim < threshold:
+            return "Unknown", best_sim
+        if len(ranked) >= 2 and self.match_margin > 0.0:
+            second_sim = ranked[1][1]
+            if (best_sim - second_sim) < self.match_margin:
+                return "Unknown", best_sim
+        return best_name, best_sim
 
     def get_db_fingerprint(self) -> str:
-        """Return a short deterministic hash of the current face database (labels + embeddings)."""
+        """Return a short deterministic hash of the current face database and matching pipeline."""
         with self.lock:
             h = hashlib.sha1()
-            h.update(f"model={self.recognizer_id};n={len(self.labels)};".encode("utf-8"))
+            h.update(
+                (
+                    f"model={self.recognizer_id};det={self.active_detector};"
+                    f"tta={int(self.flip_tta)};margin={self.match_margin:.3f};"
+                    f"asnorm={int(self.asnorm_enabled)};mt={self.multi_template_mode};"
+                    f"n={len(self.labels)};"
+                ).encode("utf-8")
+            )
             if self.labels:
                 h.update("|".join(self.labels).encode("utf-8"))
             if self.embeddings is not None and self.embeddings.shape[0] > 0:
@@ -1618,7 +2124,7 @@ class FaceRecognitionEngine:
                             for tid, bbox, det, lms in tracked
                         ]
                         views, finals = selector.step(
-                            now, frame, faces_in, self.align_face, self.extract_embeddings_from_aligned,
+                            now, frame, faces_in, self.align_face, self.extract_embeddings_with_norms,
                             lambda feat: self._match_embedding_impl(feat, threshold),
                         )
                         for win, reason in finals:

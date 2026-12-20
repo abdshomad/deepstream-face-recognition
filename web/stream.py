@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import cv2
+import numpy as np
 
 from web.best_shot import BestShotConfig, BestShotSelector
 from web.engine import FaceRecognitionEngine
@@ -531,6 +532,12 @@ class LiveStreamManager:
             self.fr_det_conf = max(0.05, min(0.95, float(os.getenv("FR_DET_CONF", "0.20"))))
         except ValueError:
             self.fr_det_conf = 0.20
+        self.fr_native_crop = os.getenv("FR_NATIVE_CROP", "true").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
         self._tracker: Optional[FaceTracker] = None
         self._selector: Optional[BestShotSelector] = None
         self._selector_reset = False
@@ -542,6 +549,7 @@ class LiveStreamManager:
         self._ai_lock = threading.Lock()
         self._ai_wake = threading.Event()
         self._ai_pending_frame = None
+        self._ai_pending_native_frame = None
         self._ai_pending_seq = 0
         self._ai_pending_vframe_idx = -1
         self._ai_pending_video_key: Optional[str] = None
@@ -618,6 +626,7 @@ class LiveStreamManager:
 
         with self._ai_lock:
             self._ai_pending_frame = None
+            self._ai_pending_native_frame = None
             self._ai_pending_seq = 0
             self._ai_pending_vframe_idx = -1
             self._ai_pending_video_key = None
@@ -913,7 +922,7 @@ class LiveStreamManager:
         with self.lock:
             cfg = (
                 f"{db_fp}|t={self.threshold:.2f}|{self.fr_cfg.fingerprint()}"
-                f"|dc={self.fr_det_conf:.2f}|bestshot1"
+                f"|dc={self.fr_det_conf:.2f}|nc={int(self.fr_native_crop)}|bestshot2"
             )
         return hashlib.sha1(cfg.encode("utf-8")).hexdigest()[:20]
 
@@ -1333,7 +1342,10 @@ class LiveStreamManager:
 
                         h, w = frame.shape[:2]
                         max_dim = max(w, h)
+                        native_frame = None
                         if max_dim > 960:
+                            if self.fr_native_crop:
+                                native_frame = frame
                             scale = 960.0 / max_dim
                             frame = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))))
 
@@ -1417,9 +1429,10 @@ class LiveStreamManager:
                                 with self.lock:
                                     self.current_faces = []
                         else:
-                            # Publish clean frame to async AI 1-slot mailbox (never blocks video)
+                            # Publish clean frame (plus native full-res buffer if scaled) to async AI 1-slot mailbox
                             with self._ai_lock:
                                 self._ai_pending_frame = frame
+                                self._ai_pending_native_frame = native_frame
                                 self._ai_pending_vframe_idx = cur_vframe_idx
                                 self._ai_pending_video_key = video_key
                                 self._ai_pending_cache_fp = cache_fp
@@ -1821,6 +1834,7 @@ class LiveStreamManager:
                 if self._ai_pending_seq == last_seq or self._ai_pending_frame is None:
                     continue
                 frame = self._ai_pending_frame.copy()
+                native_frame = self._ai_pending_native_frame
                 pending_vframe_idx = self._ai_pending_vframe_idx
                 pending_video_key = self._ai_pending_video_key
                 pending_cache_fp = self._ai_pending_cache_fp
@@ -1846,8 +1860,19 @@ class LiveStreamManager:
                 time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 to_enqueue = []
 
-                embed = self.engine.extract_embeddings_from_aligned
+                embed = self.engine.extract_embeddings_with_norms
                 match = lambda feat: self.engine._match_embedding_impl(feat, cur_thresh)
+                if native_frame is not None:
+                    sx = native_frame.shape[1] / float(frame.shape[1])
+                    sy = native_frame.shape[0] / float(frame.shape[0])
+
+                    def align_fn(_src_frame, lms):
+                        nlms = np.asarray(lms, dtype=np.float32).copy()
+                        nlms[:, 0] *= sx
+                        nlms[:, 1] *= sy
+                        return self.engine.align_face(native_frame, nlms)
+                else:
+                    align_fn = self.engine.align_face
 
                 if reset_selector:
                     # New video item or tracker: track ids restart, so decide and report every open window.
@@ -1868,7 +1893,7 @@ class LiveStreamManager:
                         (int(tid), bbox, det, lms, self.engine.estimate_head_pose(lms))
                         for tid, bbox, det, lms in tracked
                     ]
-                    views, finals = selector.step(now_ts, frame, faces_in, self.engine.align_face, embed, match)
+                    views, finals = selector.step(now_ts, frame, faces_in, align_fn, embed, match)
                     for (tid, bbox, det, _lms, pose), (win, quality) in zip(faces_in, views):
                         buffering = not win.evaluated
                         face, overlay = self._face_entry(
@@ -2122,6 +2147,12 @@ class LiveStreamManager:
                 "fr_max_yaw_deg": self.fr_cfg.max_yaw_deg,
                 "fr_max_pitch_deg": self.fr_cfg.max_pitch_deg,
                 "fr_det_conf": self.fr_det_conf,
+                "fr_native_crop": self.fr_native_crop,
+                "active_detector": self.engine.active_detector,
+                "active_provider": self.engine.active_provider,
+                "flip_tta": self.engine.flip_tta,
+                "match_margin": self.engine.match_margin,
+                "asnorm_enabled": self.engine.asnorm_enabled,
                 "fr_tracks_open": len(self._selector.windows) if self._selector is not None else 0,
                 "cache_hit": self.cache_hit,
                 "cached_frames": self.cached_frames_count,

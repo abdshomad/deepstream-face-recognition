@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from web.analytics import SightingsAnalyticsDB
 from web.candidates import UnknownCandidateClusterer
 from web.engine import FaceRecognitionEngine
+from web.recognizers import RECOGNIZERS
 from web.stream import (
     LiveStreamManager,
     MultiStreamManager,
@@ -76,7 +77,7 @@ def _active_threshold(value: Optional[float]) -> float:
 def _candidate_flags() -> dict:
     return {
         model_id: 1 if candidate_clusterer.files_ready(model_id) else 0
-        for model_id in ("webface_r50", "glintr100")
+        for model_id in RECOGNIZERS
     }
 
 
@@ -113,7 +114,7 @@ def _run_recognizer_switch(model_id: str):
                 dropped = candidate_clusterer.rebuild_files(
                     model_id,
                     lambda image: engine.embed_largest_face(
-                        prepared["session"], prepared["input_name"], image
+                        prepared["session"], prepared["input_name"], image, model_id=model_id
                     ),
                     _sample_progress,
                 )
@@ -179,6 +180,7 @@ async def serve_index():
 @app.get("/api/health")
 async def health():
     eng_ready = engine.is_ready()
+    det_label = "SCRFD-10G" if engine.active_detector == "scrfd_10g" else "YOLOv7-Face"
     return {
         "status": "ok",
         "app_name": APP_NAME,
@@ -189,10 +191,14 @@ async def health():
         "container_running": is_container_running(),
         "docker_image": DOCKER_IMAGE,
         "inference_backend": (
-            f"ONNXRuntime {engine.active_provider} (YOLOv7-Face + {engine.recognizer_label})"
+            f"ONNXRuntime {engine.active_provider} ({det_label} + {engine.recognizer_label})"
         ),
+        "detector": engine.active_detector,
         "recognizer": engine.recognizer_id,
         "active_provider": engine.active_provider,
+        "flip_tta": engine.flip_tta,
+        "match_margin": engine.match_margin,
+        "asnorm_enabled": engine.asnorm_enabled,
         "engines": {
             "primary_engine": engine.det_sess is not None,
             "secondary_engine": engine.rec_sess is not None,
@@ -562,7 +568,7 @@ async def clear_faces():
     multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "cleared",
-        "removed": ["face_db_webface_r50.npz", "face_db_glintr100.npz", "labels.txt", "face_metadata.json"],
+        "removed": [f"face_db_{mid}.npz" for mid in RECOGNIZERS] + ["labels.txt", "face_metadata.json"],
     }
 
 

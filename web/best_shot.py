@@ -35,6 +35,13 @@ def _env(name: str, default: float, lo: float, hi: float) -> float:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 @dataclass
 class BestShotConfig:
     top_k: int = 5                       # shots kept per track and fused
@@ -48,7 +55,10 @@ class BestShotConfig:
     window_sec: float = 10.0             # final decision + new window for long stays
     presence_interval_sec: float = 60.0  # same track and identity: report again after this
     min_event_quality: float = 0.30      # appearances whose best shot is worse are not reported
-    outlier_cos: float = 0.30            # shots this far from the fused feature are dropped
+    outlier_cos: float = 0.38            # shots this far from the anchor feature are dropped
+    min_shot_gap_sec: float = 0.25       # minimum temporal gap between retained top-K shots
+    gap_override_margin: float = 0.15    # allow extra shot inside gap if beating best by this
+    use_feat_norm_weight: bool = True    # weight fusion by pre-normalized feature norm when available
 
     @classmethod
     def from_env(cls) -> "BestShotConfig":
@@ -64,12 +74,18 @@ class BestShotConfig:
             window_sec=_env("FR_WINDOW_SEC", 10.0, 1.0, 600.0),
             presence_interval_sec=_env("FR_PRESENCE_INTERVAL_SEC", 60.0, 0.0, 3600.0),
             min_event_quality=_env("FR_MIN_EVENT_QUALITY", 0.30, 0.0, 1.0),
+            outlier_cos=_env("FR_OUTLIER_COS", 0.38, 0.0, 0.95),
+            min_shot_gap_sec=_env("FR_MIN_SHOT_GAP_SEC", 0.25, 0.0, 5.0),
+            gap_override_margin=_env("FR_GAP_OVERRIDE_MARGIN", 0.15, 0.0, 1.0),
+            use_feat_norm_weight=_env_bool("FR_NORM_WEIGHT", True),
         )
 
     def fingerprint(self) -> str:
         return (
             f"k={self.top_k}|y={self.max_yaw_deg:.0f}|p={self.max_pitch_deg:.0f}"
             f"|e={self.min_eye_px:.0f}|eq={self.early_quality:.2f}|mw={self.max_wait_sec:.1f}"
+            f"|oc={self.outlier_cos:.2f}|gap={self.min_shot_gap_sec:.2f}"
+            f"|gm={self.gap_override_margin:.2f}|nw={int(self.use_feat_norm_weight)}"
         )
 
 
@@ -102,6 +118,8 @@ class Shot:
     det_score: float
     pose: Tuple[float, float, float]
     feat: Optional[np.ndarray] = None  # filled once, the first time this shot is fused
+    ts: float = 0.0
+    feat_norm: float = 0.0
 
 
 @dataclass(eq=False)
@@ -190,14 +208,38 @@ class BestShotSelector:
 
         lms = np.asarray(lms, dtype=np.float32).reshape(5, 2)
         q = base_quality(det_score, pose[0], pose[1], lms, self.cfg)
+        if q <= 0.0:
+            return win, q
+
         full = len(win.shots) >= self.cfg.top_k
+        gap = self.cfg.min_shot_gap_sec
+        nearby = [s for s in win.shots if abs(now - s.ts) < gap] if (gap > 0.0 and win.shots) else []
+
+        if nearby:
+            closest = min(nearby, key=lambda s: abs(now - s.ts))
+            can_replace = q + W_SHARP > closest.quality
+            can_override = (not full) and (q + W_SHARP >= win.best_quality + self.cfg.gap_override_margin)
+            if not (can_replace or can_override):
+                return win, q
+            aligned = align_fn(frame, lms)
+            q += W_SHARP * sharpness(aligned)
+            if q > closest.quality:
+                win.shots.remove(closest)
+                win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now))
+                win.shots.sort(key=lambda s: s.quality, reverse=True)
+            elif not full and q >= win.best_quality + self.cfg.gap_override_margin:
+                win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now))
+                win.shots.sort(key=lambda s: s.quality, reverse=True)
+                del win.shots[self.cfg.top_k:]
+            return win, q
+
         # Sharpness can add at most W_SHARP: skip the image work when the shot cannot get in.
-        if q <= 0.0 or (full and q + W_SHARP <= win.shots[-1].quality):
+        if full and q + W_SHARP <= win.shots[-1].quality:
             return win, q
         aligned = align_fn(frame, lms)
         q += W_SHARP * sharpness(aligned)
         if not full or q > win.shots[-1].quality:
-            win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose))
+            win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now))
             win.shots.sort(key=lambda s: s.quality, reverse=True)
             del win.shots[self.cfg.top_k:]
         return win, q
@@ -231,9 +273,17 @@ class BestShotSelector:
         wins = [w for w in dict.fromkeys(wins) if w.shots]
         pending = [s for w in wins for s in w.shots if s.feat is None]
         if pending:
-            feats = np.asarray(embed_fn([s.aligned for s in pending]), dtype=np.float32)
-            for s, f in zip(pending, feats):
+            res = embed_fn([s.aligned for s in pending])
+            if isinstance(res, tuple):
+                raw_feats, raw_norms = res
+                norms = np.asarray(raw_norms, dtype=np.float32) if raw_norms is not None else None
+            else:
+                raw_feats, norms = res, None
+            feats = np.asarray(raw_feats, dtype=np.float32)
+            for idx, (s, f) in enumerate(zip(pending, feats)):
                 s.feat = f
+                if norms is not None and idx < len(norms):
+                    s.feat_norm = float(norms[idx])
             self.embedded += len(pending)
         for w in wins:
             w.rep_feat = self._fuse(w.shots)
@@ -243,17 +293,35 @@ class BestShotSelector:
             w.stale = False
 
     def _fuse(self, shots: List[Shot]) -> np.ndarray:
-        """Quality-weighted mean of L2-normalized features; drops shots that disagree
-        (a tracker ID switch or a bad crop). The best shot is always kept."""
-        feats = np.stack([s.feat for s in shots])
-        weights = np.array([s.quality for s in shots], dtype=np.float32)
-        mean = _unit(weights @ feats)
-        if len(shots) > 2:
-            keep = feats @ mean >= self.cfg.outlier_cos
-            keep[0] = True
-            if not keep.all():
-                mean = _unit(weights[keep] @ feats[keep])
-        return mean
+        """Quality-weighted fusion using an anchor-based outlier filter.
+
+        When AdaFace feature norms are present (> 1.5), they modulate the heuristic
+        quality weight because noisy/blurry crops have lower feature norms even if
+        Laplacian variance looks high. Outlier pruning compares against the
+        weighted-medoid anchor shot so two intruder frames cannot pull the mean away.
+        """
+        feats = np.stack([s.feat for s in shots]).astype(np.float32)
+        w_heur = np.array([max(1e-3, float(s.quality)) for s in shots], dtype=np.float32)
+        if self.cfg.use_feat_norm_weight and all(s.feat_norm > 1.5 for s in shots):
+            norms = np.array([s.feat_norm for s in shots], dtype=np.float32)
+            norm_w = np.clip((norms - 10.0) / 18.0, 0.10, 1.50).astype(np.float32)
+            weights = (w_heur * norm_w).astype(np.float32)
+        else:
+            weights = w_heur
+
+        if len(shots) == 1:
+            return _unit(feats[0])
+
+        if len(shots) >= 3:
+            sim_mat = feats @ feats.T
+            anchor_idx = int(np.argmax(sim_mat @ weights))
+        else:
+            anchor_idx = int(np.argmax(weights))
+
+        anchor = feats[anchor_idx]
+        keep = (feats @ anchor) >= self.cfg.outlier_cos
+        keep[anchor_idx] = True
+        return _unit(weights[keep] @ feats[keep])
 
     # -- reporting ----------------------------------------------------------
 
