@@ -91,14 +91,29 @@ flowchart TD
 | `FR_TRACK_LOST_SEC` | 1.5 | Track unseen this long: final decision, window closed |
 | `FR_WINDOW_SEC` | 10 | Long-staying track: final decision, window rolled (identity kept) |
 | `FR_PRESENCE_INTERVAL_SEC` | 60 | Same track, same identity: report again only after this |
-| `FR_MIN_EVENT_QUALITY` | 0.30 | Appearances whose best shot is worse are not reported |
+| `FR_MIN_EVENT_QUALITY` | 0.30 | Known-person appearances whose best shot is worse are not reported |
+| `FR_MIN_UNKNOWN_QUALITY` | 0.50 | "Unknown" (stranger) needs a good face: a poor face is no evidence of a stranger |
 
 - **Quality score** (0..1) = `0.30 pose + 0.25 sharpness + 0.25 size + 0.20 det score`. Sharpness is the Laplacian variance of the aligned crop.
+- **Not a face**: a detection is unusable when its eyes sit below 70% of the box height or the box is wider than 1.4x or narrower than 0.5x its height. Example: the top of a bowed head under a ceiling camera, where 5-point pose still looks frontal. On ChokePoint CCTV this cut no recognized face.
 - **Fusion**: quality-weighted mean of the top-K embeddings. Shots with cosine < 0.30 to the mean are dropped (catches a tracker ID switch). The best shot is always kept.
 - **Cost**: a shot is aligned only if it can still enter the top-K (size, pose and det score are known first; sharpness adds at most 0.25). Each shot is embedded at most once and its feature is kept, so a final decision only embeds shots added since the last one. Early and final decisions of one frame share one batch. A gallery change re-matches the kept features without re-embedding.
 - **Similarity is the real cosine score**: there is no confidence boosting.
-- **Events**: one per appearance, sent at the final decision, using the best shot as the capture. A new event for the same track only when its identity changes or after `FR_PRESENCE_INTERVAL_SEC`.
+- **Events**: one per appearance, sent at the final decision. The event carries the best shot: the capture image, and the **time and frame the person was seen**, not the decision time. A new event for the same track only when its identity changes or after `FR_PRESENCE_INTERVAL_SEC`.
+- **Split or revived tracks**: ByteTrack can revive a lost id, or split one walk into two ids. Neither is reported twice: the same enrolled name, or an Unknown with cosine >= 0.5, seen by this camera within `FR_PRESENCE_INTERVAL_SEC` is the same appearance. Unknown -> known is still reported.
+- **End of video / stop**: windows still open are decided and reported, and the I/O queue is drained before the threads exit.
 - **Invalidation**: enrolling re-decides Unknown tracks in view from their kept shots. Deleting, renaming, or a threshold change of `|Δ| ≥ 0.05` re-decides every track. A new video item or tracker change finalizes all open windows.
+
+### Validation on CCTV (ChokePoint P1E_S1, 25 people, gallery from still photos)
+
+| Camera | Version | Correct | Wrong name | Missed | Extra events | Stray | Mean similarity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| C1 (frontal) | before (21b1441) | 25 | 0 | 0 | 4 | 1 | 0.597 |
+| C1 (frontal) | best-shot | **25** | **0** | **0** | **0** | **0** | **0.752** |
+| C2 (angled) | before (21b1441) | 25 | 0 | 0 | 0 | 2 | 0.615 |
+| C2 (angled) | best-shot | **25** | **0** | **0** | **0** | **0** | **0.721** |
+
+Dataset: [ChokePoint](https://zenodo.org/records/815657) (CC BY-NC 4.0), 800x600 @ 30 fps, faces ~17 px between the eyes.
 
 ---
 
@@ -128,3 +143,25 @@ flowchart TD
   "cached_frames": 70
 }
 ```
+
+### Update (merge of upstream 39faf2b: TRT FP16, SCRFD-10G, AdaFace-R100, Flip-TTA, AS-Norm)
+
+ChokePoint P1E_S1, cameras C1–C3 (75 walk-throughs, gallery of 29 ChokePoint people enrolled
+from the dataset stills plus 6 unrelated people), live pipeline, result cache off, threshold 0.40:
+
+| Setting | Correct | Wrong name | Only Unknown | Missed |
+|---|---|---|---|---|
+| AS-Norm on (upstream default) | 70/75 | 0 | 4 | 1 |
+| **AS-Norm off (new default)** | **74/75** | **0** | 0 | 1 |
+
+AS-Norm rescales scores, so the 0.40 threshold no longer fits; it is now off by default
+(`FR_ASNORM_ENABLED=true` re-enables it, with a re-tuned threshold).
+
+**Scene cuts (edited video).** In TV/YouTube footage a track could continue across a hard cut onto
+whoever stood at the same spot, and cached replay then painted the first name onto that person.
+`SceneCutDetector` (colour histogram distance > 0.30 *and* > 30% of thumbnail pixels changed)
+now ends all tracks at a cut; track ids keep increasing across tracker resets. Measured: Friends
+cuts change 42–71% of pixels, fixed CCTV at most 13%; 0 of 73 Friends tracks cross a cut, and
+ChokePoint stays 74/75.
+
+Tools: `outputs/eval/tools/chokepoint_eval.py`, `check_cuts.py`, `make_report.py`, `record_demo.py`.

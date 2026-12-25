@@ -17,7 +17,7 @@ from typing import Dict, List, Optional
 import cv2
 import numpy as np
 
-from web.best_shot import BestShotConfig, BestShotSelector
+from web.best_shot import BestShotConfig, BestShotSelector, SceneCutDetector
 from web.engine import FaceRecognitionEngine
 from web.tracker import FaceTracker
 
@@ -922,7 +922,7 @@ class LiveStreamManager:
         with self.lock:
             cfg = (
                 f"{db_fp}|t={self.threshold:.2f}|{self.fr_cfg.fingerprint()}"
-                f"|dc={self.fr_det_conf:.2f}|nc={int(self.fr_native_crop)}|bestshot2"
+                f"|dc={self.fr_det_conf:.2f}|nc={int(self.fr_native_crop)}|bestshot3cut"
             )
         return hashlib.sha1(cfg.encode("utf-8")).hexdigest()[:20]
 
@@ -1795,20 +1795,27 @@ class LiveStreamManager:
         }
         return face, overlay
 
-    def _report(self, selector, finals, now_ts, run_id, cam_title, now_iso, time_str) -> list:
-        """I/O jobs for decided windows worth reporting (best shot as snapshot); then close them.
+    def _report(self, selector, finals, now_ts, run_id, cam_title) -> list:
+        """I/O jobs for decided windows worth reporting; then close them.
 
-        Caller holds engine.lock.
+        The event carries the best shot: its image, and the time and frame it was seen
+        (the decision itself comes up to FR_TRACK_LOST_SEC later). Caller holds engine.lock.
         """
         jobs = []
         for win, reason in finals:
             if selector.should_emit(win, now_ts):
                 best = win.best
+                seen = datetime.fromtimestamp(best.ts or now_ts)
+                time_str = seen.strftime("%Y-%m-%d %H:%M:%S")
                 face, _ = self._face_entry(
                     win.track_id, win.name or "Unknown", win.sim, best.bbox, best.det_score,
                     best.pose, best.quality, False, 0, run_id, time_str,
                 )
-                jobs.append((best.frame, face, win.rep_feat, cam_title, now_iso, time_str, self.frames_processed))
+                frame_no = best.frame_idx if best.frame_idx >= 0 else self.frames_processed
+                jobs.append((
+                    best.frame, face, win.rep_feat, cam_title,
+                    seen.astimezone(timezone.utc).isoformat(), time_str, frame_no,
+                ))
                 selector.mark_emitted(win, now_ts)
             selector.close(win, reason, now_ts)
         return jobs
@@ -1824,6 +1831,8 @@ class LiveStreamManager:
         last_seq = 0
         ai_win_start = time.time()
         ai_win_frames = 0
+        selector = None
+        cut_detector = SceneCutDetector()
         while not self.stop_event.is_set():
             self._ai_wake.wait(timeout=0.15)
             self._ai_wake.clear()
@@ -1856,7 +1865,6 @@ class LiveStreamManager:
                     continue
 
                 now_ts = time.time()
-                now_iso = datetime.now(timezone.utc).isoformat()
                 time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 to_enqueue = []
 
@@ -1877,10 +1885,19 @@ class LiveStreamManager:
                 if reset_selector:
                     # New video item or tracker: track ids restart, so decide and report every open window.
                     tracker.reset()
+                    cut_detector.reset()
                     with self.engine.lock:
                         to_enqueue += self._report(
-                            selector, selector.flush(now_ts, embed, match),
-                            now_ts, run_id, cam_title, now_iso, time_str,
+                            selector, selector.flush(now_ts, embed, match), now_ts, run_id, cam_title,
+                        )
+                elif cut_detector.is_cut(frame):
+                    # Hard cut in edited video: a track must not carry one person's name onto
+                    # whoever stands at the same spot in the next shot.
+                    tracker.reset()
+                    with self.engine.lock:
+                        to_enqueue += self._report(
+                            selector, selector.flush(now_ts, embed, match, same_video=True),
+                            now_ts, run_id, cam_title,
                         )
 
                 dets = self.engine.detect_faces(frame, conf_thresh=self.fr_det_conf)
@@ -1893,7 +1910,9 @@ class LiveStreamManager:
                         (int(tid), bbox, det, lms, self.engine.estimate_head_pose(lms))
                         for tid, bbox, det, lms in tracked
                     ]
-                    views, finals = selector.step(now_ts, frame, faces_in, align_fn, embed, match)
+                    views, finals = selector.step(
+                        now_ts, frame, faces_in, align_fn, embed, match, pending_vframe_idx
+                    )
                     for (tid, bbox, det, _lms, pose), (win, quality) in zip(faces_in, views):
                         buffering = not win.evaluated
                         face, overlay = self._face_entry(
@@ -1902,7 +1921,7 @@ class LiveStreamManager:
                         )
                         faces_now.append(face)
                         overlays_now.append(overlay)
-                    to_enqueue += self._report(selector, finals, now_ts, run_id, cam_title, now_iso, time_str)
+                    to_enqueue += self._report(selector, finals, now_ts, run_id, cam_title)
 
                 ai_win_frames += 1
                 if pending_video_key and pending_vframe_idx >= 0:
@@ -1972,151 +1991,173 @@ class LiveStreamManager:
             finally:
                 self.engine.exit_inference()
 
+        # Playback ended or was stopped: decide and report the people still in view.
+        # Reported here, not queued: the I/O thread is shutting down too.
+        if selector is not None and selector.windows:
+            jobs = []
+            self.engine.enter_inference()
+            try:
+                with self.engine.lock:
+                    now_ts = time.time()
+                    jobs = self._report(selector, selector.flush(now_ts, embed, match), now_ts, run_id, cam_title)
+            except Exception:
+                log.exception("slot %s: final flush failed", self.slot_id)
+            finally:
+                self.engine.exit_inference()
+            for job in jobs:
+                self._process_event(job)
+
     def _io_worker(self):
-        """Background I/O worker for face crops, panoramic snapshots, alarms, and candidate clustering."""
-        while not self.stop_event.is_set():
+        """Background I/O worker for face crops, panoramic snapshots, alarms, and candidate clustering.
+
+        Drains what is queued before exiting, so the last appearances of a run are not lost.
+        """
+        while not (self.stop_event.is_set() and self._io_queue.empty()):
             try:
                 job = self._io_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
+            self._process_event(job)
 
-            raw_frame, f, feat_vec, cam_title, now_iso, time_str, frame_idx = job
-            try:
-                cap_url = self._save_face_crop(raw_frame, f["bbox"]) if raw_frame is not None else None
-                ev_entry = {
+    def _process_event(self, job):
+        raw_frame, f, feat_vec, cam_title, now_iso, time_str, frame_idx = job
+        try:
+            cap_url = self._save_face_crop(raw_frame, f["bbox"]) if raw_frame is not None else None
+            ev_entry = {
+                "timestamp": now_iso,
+                "frame": frame_idx,
+                "track_id": f["track_id"],
+                "name": f["name"],
+                "sticky_held": f["sticky_held"],
+                "similarity": f["similarity"],
+                "quality": f.get("quality"),
+                "id_number": f["id_number"],
+                "department": f["department"],
+                "thumb_url": f["thumb_url"],
+                "capture_url": cap_url,
+                "camera": cam_title,
+                "slot_id": self.slot_id,
+            }
+            cap_entry = None
+            alarm_entry = None
+
+            if cap_url:
+                is_unknown = f["name"] == "Unknown"
+                score_pct = (
+                    round(f["det_score"] * 100.0, 2)
+                    if is_unknown
+                    else round(f["similarity"] * 100.0, 2)
+                )
+                pano_url = self._save_panoramic_snapshot(raw_frame, f["bbox"]) if raw_frame is not None else cap_url
+                cap_entry = {
+                    "id": uuid.uuid4().hex[:10],
                     "timestamp": now_iso,
-                    "frame": frame_idx,
-                    "track_id": f["track_id"],
-                    "name": f["name"],
-                    "sticky_held": f["sticky_held"],
-                    "similarity": f["similarity"],
-                    "id_number": f["id_number"],
-                    "department": f["department"],
-                    "thumb_url": f["thumb_url"],
+                    "time_str": time_str,
                     "capture_url": cap_url,
+                    "name": f["name"],
+                    "is_unknown": is_unknown,
+                    "similarity": score_pct,
+                    "track_id": f["track_id"],
                     "camera": cam_title,
                     "slot_id": self.slot_id,
                 }
-                cap_entry = None
-                alarm_entry = None
+                alarm_uid = uuid.uuid4().hex[:10]
+                alarm_no = f"JQ110000{datetime.now().strftime('%Y%m%d%H%M%S')}{self.slot_id}"
+                area_name = "Local Video" if self.slot_id == 0 else f"YouTube Channel {self.slot_id + 1}"
+                is_poi = bool(f.get("is_poi")) and not is_unknown
+                poi_prio = f.get("poi_priority") if is_poi else None
+                poi_libs = list(f.get("poi_libraries") or []) if is_poi else []
+                prio_names = {1: "Critical", 2: "High", 3: "Medium", 4: "Low", 5: "Info"}
+                alarm_level_str = (
+                    f"POI P{poi_prio} ({prio_names.get(poi_prio, 'Alert')})"
+                    if is_poi and poi_prio
+                    else ("Level 2" if is_unknown else "Level 1")
+                )
+                alarm_type_str = (
+                    "POI Watchlist alarm"
+                    if is_poi
+                    else ("Unknown face alarm" if is_unknown else "Surveillance library alarm")
+                )
+                alarm_entry = {
+                    "id": alarm_uid,
+                    "alarm_no": alarm_no,
+                    "timestamp": now_iso,
+                    "time_str": time_str,
+                    "surveillance_time": f.get("surv_time") or time_str,
+                    "alarm_level": alarm_level_str,
+                    "alarm_type": alarm_type_str,
+                    "library": "Stranger / Unknown" if is_unknown else (f["department"] or "V.I.P. library"),
+                    "status": "unconfirmed",
+                    "handling_status": "Awaiting confirmation",
+                    "collected": False,
+                    "handling_log": [
+                        {"time": time_str, "action": "Alarm triggered", "operator": "System"}
+                    ],
+                    "is_unknown": is_unknown,
+                    "is_poi": is_poi,
+                    "poi_priority": poi_prio,
+                    "poi_libraries": poi_libs,
+                    "camera": cam_title,
+                    "area_name": area_name,
+                    "slot_id": self.slot_id,
+                    "name": f["name"],
+                    "id_number": (f"Track #{f['track_id']}" if f["track_id"] is not None else "Unregistered") if is_unknown else (f["id_number"] or "Enrolled"),
+                    "notes": f.get("notes", ""),
+                    "similarity": score_pct,
+                    "capture_url": cap_url,
+                    "panoramic_url": pano_url or cap_url,
+                    "ref_url": None if is_unknown else (f["thumb_url"] or cap_url),
+                    "track_id": f["track_id"],
+                    "cumulative_alarms": 1,
+                }
 
-                if cap_url:
-                    is_unknown = f["name"] == "Unknown"
-                    score_pct = (
-                        round(f["det_score"] * 100.0, 2)
-                        if is_unknown
-                        else round(f["similarity"] * 100.0, 2)
-                    )
-                    pano_url = self._save_panoramic_snapshot(raw_frame, f["bbox"]) if raw_frame is not None else cap_url
-                    cap_entry = {
-                        "id": uuid.uuid4().hex[:10],
-                        "timestamp": now_iso,
-                        "time_str": time_str,
-                        "capture_url": cap_url,
-                        "name": f["name"],
-                        "is_unknown": is_unknown,
-                        "similarity": score_pct,
-                        "track_id": f["track_id"],
-                        "camera": cam_title,
-                        "slot_id": self.slot_id,
-                    }
-                    alarm_uid = uuid.uuid4().hex[:10]
-                    alarm_no = f"JQ110000{datetime.now().strftime('%Y%m%d%H%M%S')}{self.slot_id}"
-                    area_name = "Local Video" if self.slot_id == 0 else f"YouTube Channel {self.slot_id + 1}"
-                    is_poi = bool(f.get("is_poi")) and not is_unknown
-                    poi_prio = f.get("poi_priority") if is_poi else None
-                    poi_libs = list(f.get("poi_libraries") or []) if is_poi else []
-                    prio_names = {1: "Critical", 2: "High", 3: "Medium", 4: "Low", 5: "Info"}
-                    alarm_level_str = (
-                        f"POI P{poi_prio} ({prio_names.get(poi_prio, 'Alert')})"
-                        if is_poi and poi_prio
-                        else ("Level 2" if is_unknown else "Level 1")
-                    )
-                    alarm_type_str = (
-                        "POI Watchlist alarm"
-                        if is_poi
-                        else ("Unknown face alarm" if is_unknown else "Surveillance library alarm")
-                    )
-                    alarm_entry = {
-                        "id": alarm_uid,
-                        "alarm_no": alarm_no,
-                        "timestamp": now_iso,
-                        "time_str": time_str,
-                        "surveillance_time": f.get("surv_time") or time_str,
-                        "alarm_level": alarm_level_str,
-                        "alarm_type": alarm_type_str,
-                        "library": "Stranger / Unknown" if is_unknown else (f["department"] or "V.I.P. library"),
-                        "status": "unconfirmed",
-                        "handling_status": "Awaiting confirmation",
-                        "collected": False,
-                        "handling_log": [
-                            {"time": time_str, "action": "Alarm triggered", "operator": "System"}
-                        ],
-                        "is_unknown": is_unknown,
-                        "is_poi": is_poi,
-                        "poi_priority": poi_prio,
-                        "poi_libraries": poi_libs,
-                        "camera": cam_title,
-                        "area_name": area_name,
-                        "slot_id": self.slot_id,
-                        "name": f["name"],
-                        "id_number": (f"Track #{f['track_id']}" if f["track_id"] is not None else "Unregistered") if is_unknown else (f["id_number"] or "Enrolled"),
-                        "notes": f.get("notes", ""),
-                        "similarity": score_pct,
-                        "capture_url": cap_url,
-                        "panoramic_url": pano_url or cap_url,
-                        "ref_url": None if is_unknown else (f["thumb_url"] or cap_url),
-                        "track_id": f["track_id"],
-                        "cumulative_alarms": 1,
-                    }
+            with self.lock:
+                self.recent_events.appendleft(ev_entry)
+                if cap_entry is not None:
+                    self.total_captures_today += 1
+                    self.recent_captures.appendleft(cap_entry)
+                if alarm_entry is not None:
+                    self.alarms.appendleft(alarm_entry)
 
-                with self.lock:
-                    self.recent_events.appendleft(ev_entry)
-                    if cap_entry is not None:
-                        self.total_captures_today += 1
-                        self.recent_captures.appendleft(cap_entry)
-                    if alarm_entry is not None:
-                        self.alarms.appendleft(alarm_entry)
+            if self.on_event_cb and (cap_entry is not None or alarm_entry is not None):
+                self.on_event_cb(cap_entry, alarm_entry, feat_vec)
 
-                if self.on_event_cb and (cap_entry is not None or alarm_entry is not None):
-                    self.on_event_cb(cap_entry, alarm_entry, feat_vec)
-
-                if (
-                    cap_url
-                    and f["name"] == "Unknown"
-                    and self.candidate_clusterer is not None
-                    and feat_vec is not None
-                ):
-                    self.candidate_clusterer.add_unknown(
-                        embedding=feat_vec,
-                        capture_url=cap_url,
-                        camera=cam_title,
-                        det_score=f["det_score"],
-                        timestamp=now_iso,
-                        library_group=(
-                            self.get_library_group_cb()
-                            if self.get_library_group_cb is not None
-                            else "Friends Cast"
-                        ),
-                        track_id=f.get("track_id"),
-                        slot_id=self.slot_id,
-                        run_id=f.get("run_id"),
-                    )
-                elif (
-                    cap_url
-                    and f.get("name")
-                    and f["name"] != "Unknown"
-                    and f.get("track_id") is not None
-                    and f.get("run_id") is not None
-                    and self.candidate_clusterer is not None
-                ):
-                    taken = self.candidate_clusterer.take_track_samples(
-                        self.slot_id, f["run_id"], f["track_id"]
-                    )
-                    if taken and self.on_track_resolved_cb is not None:
-                        self.on_track_resolved_cb(self.slot_id, f["name"], f["similarity"], taken)
-            except Exception:
-                log.exception("slot %s: event I/O failed", self.slot_id)
+            if (
+                cap_url
+                and f["name"] == "Unknown"
+                and self.candidate_clusterer is not None
+                and feat_vec is not None
+            ):
+                self.candidate_clusterer.add_unknown(
+                    embedding=feat_vec,
+                    capture_url=cap_url,
+                    camera=cam_title,
+                    det_score=f["det_score"],
+                    timestamp=now_iso,
+                    library_group=(
+                        self.get_library_group_cb()
+                        if self.get_library_group_cb is not None
+                        else "Friends Cast"
+                    ),
+                    track_id=f.get("track_id"),
+                    slot_id=self.slot_id,
+                    run_id=f.get("run_id"),
+                )
+            elif (
+                cap_url
+                and f.get("name")
+                and f["name"] != "Unknown"
+                and f.get("track_id") is not None
+                and f.get("run_id") is not None
+                and self.candidate_clusterer is not None
+            ):
+                taken = self.candidate_clusterer.take_track_samples(
+                    self.slot_id, f["run_id"], f["track_id"]
+                )
+                if taken and self.on_track_resolved_cb is not None:
+                    self.on_track_resolved_cb(self.slot_id, f["name"], f["similarity"], taken)
+        except Exception:
+            log.exception("slot %s: event I/O failed", self.slot_id)
 
     def get_status(self) -> dict:
         with self.lock:

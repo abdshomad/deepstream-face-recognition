@@ -568,7 +568,7 @@ async def clear_faces():
     multi_stream_mgr.schedule_gallery_claim()
     return {
         "status": "cleared",
-        "removed": [f"face_db_{mid}.npz" for mid in RECOGNIZERS] + ["labels.txt", "face_metadata.json"],
+        "removed": [f"face_db_{mid}.npz" for mid in RECOGNIZERS] + ["face_metadata.json"],
     }
 
 

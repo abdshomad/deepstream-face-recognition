@@ -125,7 +125,10 @@ class FaceRecognitionEngine:
         self.multi_template_mode = os.getenv("FR_MULTI_TEMPLATE_MODE", "max").strip().lower()
         if self.multi_template_mode not in ("max", "top2_mean"):
             self.multi_template_mode = "max"
-        self.asnorm_enabled = _env_bool("FR_ASNORM_ENABLED", True)
+        # Off by default: on ChokePoint CCTV (75 walk-throughs, 35-person gallery) AS-Norm turned
+        # 4 correct identifications into "Unknown" at the 0.40 threshold (74/75 -> 70/75, no gain in
+        # false accepts avoided: 0 wrong names either way). Re-enable only with a re-tuned threshold.
+        self.asnorm_enabled = _env_bool("FR_ASNORM_ENABLED", False)
         self.asnorm_topk = _env_int("FR_ASNORM_TOPK", 20, 5, 200)
 
         self.recognizer_cfg_path = self.root / "outputs" / "recognizer.json"
@@ -161,7 +164,6 @@ class FaceRecognitionEngine:
         self.poi_path = self.root / "outputs" / "poi_libraries.json"
         self.thumb_dir = self.root / "outputs" / "thumbnails"
         self.thumb_dir.mkdir(parents=True, exist_ok=True)
-        self.labels_path = self.root / "labels.txt"
         self.lock = threading.RLock()
 
         self.det_sess: Optional[ort.InferenceSession] = None
@@ -688,7 +690,6 @@ class FaceRecognitionEngine:
             self.labels = list(prepared["labels"])
             self._rebuild_gallery_index()
             self._update_active_provider()
-            self.labels_path.write_text("\n".join(self.labels) + ("\n" if self.labels else ""))
             self._save_recognizer_cfg()
         self._set_switch(phase=f"{RECOGNIZERS[model_id]['label']} is active", error="")
 
@@ -784,16 +785,17 @@ class FaceRecognitionEngine:
 
     def _save_meta(self):
         self.meta_path.parent.mkdir(parents=True, exist_ok=True)
-        self.meta_path.write_text(json.dumps(self.metadata, indent=2))
+        tmp = self.meta_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.metadata, indent=2))
+        os.replace(tmp, self.meta_path)  # atomic: a crash never leaves a half-written file
 
     def _save_db(self):
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(
-            str(self.db_path),
-            embeddings=self.embeddings.astype(np.float32),
-            labels=np.array(self.labels, dtype=str),
-        )
-        self.labels_path.write_text("\n".join(self.labels) + ("\n" if self.labels else ""))
+        """Persist the gallery (outputs/face_db_<model>.npz) and its metadata, each atomically.
+
+        The root labels.txt / faiss.index belong to the legacy DeepStream pipeline and are
+        not written here.
+        """
+        self._write_gallery(self.db_path, self.embeddings, self.labels)
         self._rebuild_gallery_index()
         self._save_meta()
 
@@ -993,9 +995,8 @@ class FaceRecognitionEngine:
                 path = gallery_path(self.root, model_id)
                 if path.exists():
                     path.unlink()
-            for path in [self.labels_path, self.meta_path]:
-                if path.exists():
-                    path.unlink()
+            if self.meta_path.exists():
+                self.meta_path.unlink()
 
     def _resolve_primary_photo(self, meta: dict) -> Tuple[Optional[str], Optional[str], int]:
         photos = meta.get("photos", [])
@@ -2079,7 +2080,7 @@ class FaceRecognitionEngine:
         sticky_identity: bool = True,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> dict:
-        from web.best_shot import BestShotSelector
+        from web.best_shot import BestShotSelector, SceneCutDetector
         from web.tracker import FaceTracker
 
         cap = cv2.VideoCapture(source)
@@ -2099,6 +2100,7 @@ class FaceRecognitionEngine:
         writer = cv2.VideoWriter(str(tmp_path), fourcc, fps, (width, height))
         tracker = FaceTracker(tracker_type=tracker_type)
         selector = BestShotSelector()  # sticky_identity is accepted for API compatibility only
+        cut_detector = SceneCutDetector()
 
         frame_idx = 0
         total_dets = 0
@@ -2110,6 +2112,12 @@ class FaceRecognitionEngine:
                 if not ok:
                     break
                 frame_idx += 1
+                if cut_detector.is_cut(frame):
+                    tracker.reset()  # a track must not continue across a hard cut
+                    with self.lock:
+                        selector.flush(frame_idx / fps, self.extract_embeddings_with_norms,
+                                       lambda feat: self._match_embedding_impl(feat, threshold), same_video=True)
+                        selector.windows.clear()
                 dets = self.detect_faces(frame, conf_thresh=0.30)
                 tracked = tracker.update(dets, frame)
                 total_dets += len(tracked)

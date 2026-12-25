@@ -32,9 +32,12 @@ class FaceTracker:
     def __init__(self, tracker_type: str = "bytetrack"):
         self.tracker_type = (tracker_type or "bytetrack").lower()
         self.tracker = None
+        self._id_offset = 0   # ids keep growing across resets: a new track never reuses an old id
+        self._max_id = 0
         self.reset()
 
     def reset(self):
+        self._id_offset = self._max_id
         args = SimpleNamespace(
             tracker_type=self.tracker_type,
             track_high_thresh=0.25,
@@ -84,7 +87,8 @@ class FaceTracker:
 
         results = []
         for row in tracked:
-            tid = int(row[4])
+            tid = int(row[4]) + self._id_offset
+            self._max_id = max(self._max_id, tid)
             det_idx = int(row[7]) if len(row) > 7 else -1
             if 0 <= det_idx < len(detections):
                 bbox, det_score, lms = detections[det_idx]

@@ -55,10 +55,12 @@ class BestShotConfig:
     window_sec: float = 10.0             # final decision + new window for long stays
     presence_interval_sec: float = 60.0  # same track and identity: report again after this
     min_event_quality: float = 0.30      # appearances whose best shot is worse are not reported
+    min_unknown_quality: float = 0.50    # "Unknown" (stranger) needs a good face: a poor one is no evidence
     outlier_cos: float = 0.38            # shots this far from the anchor feature are dropped
     min_shot_gap_sec: float = 0.25       # minimum temporal gap between retained top-K shots
     gap_override_margin: float = 0.15    # allow extra shot inside gap if beating best by this
     use_feat_norm_weight: bool = True    # weight fusion by pre-normalized feature norm when available
+    same_person_cos: float = 0.50        # two Unknown tracks this close are one person (track split)
 
     @classmethod
     def from_env(cls) -> "BestShotConfig":
@@ -74,6 +76,7 @@ class BestShotConfig:
             window_sec=_env("FR_WINDOW_SEC", 10.0, 1.0, 600.0),
             presence_interval_sec=_env("FR_PRESENCE_INTERVAL_SEC", 60.0, 0.0, 3600.0),
             min_event_quality=_env("FR_MIN_EVENT_QUALITY", 0.30, 0.0, 1.0),
+            min_unknown_quality=_env("FR_MIN_UNKNOWN_QUALITY", 0.50, 0.0, 1.0),
             outlier_cos=_env("FR_OUTLIER_COS", 0.38, 0.0, 0.95),
             min_shot_gap_sec=_env("FR_MIN_SHOT_GAP_SEC", 0.25, 0.0, 5.0),
             gap_override_margin=_env("FR_GAP_OVERRIDE_MARGIN", 0.15, 0.0, 1.0),
@@ -86,15 +89,34 @@ class BestShotConfig:
             f"|e={self.min_eye_px:.0f}|eq={self.early_quality:.2f}|mw={self.max_wait_sec:.1f}"
             f"|oc={self.outlier_cos:.2f}|gap={self.min_shot_gap_sec:.2f}"
             f"|gm={self.gap_override_margin:.2f}|nw={int(self.use_feat_norm_weight)}"
+            f"|uq={self.min_unknown_quality:.2f}|geo1"
         )
 
 
-def base_quality(det_score: float, yaw: float, pitch: float, lms: np.ndarray, cfg: BestShotConfig) -> float:
+def plausible_face(bbox: np.ndarray, lms: np.ndarray) -> bool:
+    """Reject detections that are not a visible face, e.g. the top of a bowed head under a
+    ceiling camera: there the eyes sit at the bottom of a wide box, and 5-point pose looks fine.
+
+    Measured on CCTV (ChokePoint): recognized faces have eyes at 0.35-0.70 of the box height
+    and box width/height 0.62-1.14; the limits below cut no recognized face.
+    """
+    x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+    w, h = x2 - x1, y2 - y1
+    if w <= 0 or h <= 0:
+        return False
+    eye_y = (float(lms[0][1] + lms[1][1]) * 0.5 - y1) / h
+    return eye_y <= 0.70 and 0.50 <= w / h <= 1.40
+
+
+def base_quality(det_score: float, yaw: float, pitch: float, lms: np.ndarray, cfg: BestShotConfig,
+                 bbox: Optional[np.ndarray] = None) -> float:
     """Quality without sharpness (no image work). 0 means unusable; max is 1 - W_SHARP."""
     eye_px = float(np.hypot(*(lms[1] - lms[0])))
     yaw_lim = cfg.max_yaw_deg or 90.0
     pitch_lim = cfg.max_pitch_deg or 90.0
     if eye_px < cfg.min_eye_px or abs(yaw) > yaw_lim or abs(pitch) > pitch_lim:
+        return 0.0
+    if bbox is not None and not plausible_face(bbox, lms):
         return 0.0
     size_q = min(1.0, (eye_px - cfg.min_eye_px) / max(1.0, 40.0 - cfg.min_eye_px))  # ~100 px face
     pose_q = max(0.0, (1.0 - (yaw / yaw_lim) ** 2) * (1.0 - (pitch / pitch_lim) ** 2))
@@ -109,6 +131,34 @@ def sharpness(aligned: np.ndarray) -> float:
     return min(1.0, math.log1p(var) / math.log1p(400.0))
 
 
+class SceneCutDetector:
+    """Detects hard cuts in edited video (TV, YouTube), where a track must not continue.
+
+    A cut changes both the colour distribution and most of the picture. Measured: cuts in
+    Friends.mp4 have Bhattacharyya > 0.30 with 42-71% of thumbnail pixels changed; fixed CCTV
+    (ChokePoint, a person right in front of the lens) never changes more than 13% of pixels.
+    """
+
+    def __init__(self, hist_dist: float = 0.30, changed_frac: float = 0.30):
+        self.hist_dist = hist_dist
+        self.changed_frac = changed_frac
+        self._prev = None
+
+    def reset(self) -> None:
+        self._prev = None
+
+    def is_cut(self, frame: np.ndarray) -> bool:
+        thumb = cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA)
+        hist = cv2.calcHist([cv2.cvtColor(thumb, cv2.COLOR_BGR2HSV)], [0, 1], None, [16, 8], [0, 180, 0, 256])
+        hist = cv2.normalize(hist, hist).flatten()
+        gray = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        prev, self._prev = self._prev, (hist, gray)
+        if prev is None:
+            return False
+        return (cv2.compareHist(prev[0], hist, cv2.HISTCMP_BHATTACHARYYA) > self.hist_dist
+                and float((np.abs(prev[1] - gray) > 25).mean()) > self.changed_frac)
+
+
 @dataclass(eq=False)
 class Shot:
     quality: float
@@ -118,8 +168,9 @@ class Shot:
     det_score: float
     pose: Tuple[float, float, float]
     feat: Optional[np.ndarray] = None  # filled once, the first time this shot is fused
-    ts: float = 0.0
-    feat_norm: float = 0.0
+    ts: float = 0.0              # when the person was seen (events report this, not the decision time)
+    feat_norm: float = 0.0       # raw feature norm (AdaFace-style models), 0 when unavailable
+    frame_idx: int = -1          # source video frame index, when known
 
 
 @dataclass(eq=False)
@@ -162,6 +213,9 @@ class BestShotSelector:
         # Last report per closed track id. The tracker can revive a lost id a moment later
         # (ByteTrack keeps lost tracks ~45 frames); that is the same appearance, not a new one.
         self._reported: Dict[int, Tuple[str, float]] = {}
+        # Recent reports of this camera: (name, fused feature, time). The tracker can also split one
+        # walk into two track ids; the second one is the same appearance.
+        self._recent: List[Tuple[str, np.ndarray, float]] = []
         self.observed = 0
         self.embedded = 0
 
@@ -173,6 +227,7 @@ class BestShotSelector:
         align_fn: AlignFn,
         embed_fn: EmbedFn,
         match_fn: MatchFn,
+        frame_idx: int = -1,
     ) -> Tuple[List[Tuple[TrackWindow, float]], List[Tuple[TrackWindow, str]]]:
         """Process one frame.
 
@@ -181,21 +236,30 @@ class BestShotSelector:
         Finished windows are already decided; the caller reports them and then
         calls ``close``.
         """
-        views = [self._observe(now, frame, f, align_fn) for f in faces]
+        views = [self._observe(now, frame, f, align_fn, frame_idx) for f in faces]
         finals = self._due_final(now)
         self._evaluate(self._due_early(now) + [w for w, _ in finals], embed_fn, match_fn, now)
         return views, finals
 
-    def flush(self, now: float, embed_fn: EmbedFn, match_fn: MatchFn) -> List[Tuple[TrackWindow, str]]:
-        """Decide and hand back every open window (scene change, tracker reset)."""
+    def flush(self, now: float, embed_fn: EmbedFn, match_fn: MatchFn,
+              same_video: bool = False) -> List[Tuple[TrackWindow, str]]:
+        """Decide and hand back every open window (new video item, tracker reset, scene cut).
+
+        ``same_video``: a cut inside one video. Track ids restart, but people reported a moment
+        ago are still the same appearance, so the cross-track dedupe memory is kept.
+        """
         finals = [(w, "lost") for w in self.windows.values()]
         self._evaluate([w for w, _ in finals], embed_fn, match_fn, now)
         self._reported.clear()  # track ids restart after a reset
+        if not same_video:
+            self._recent.clear()  # a different video item is a different scene
         return finals
 
     # -- per frame ---------------------------------------------------------
 
-    def _observe(self, now: float, frame: np.ndarray, face: tuple, align_fn: AlignFn) -> Tuple[TrackWindow, float]:
+    def _observe(
+        self, now: float, frame: np.ndarray, face: tuple, align_fn: AlignFn, frame_idx: int = -1
+    ) -> Tuple[TrackWindow, float]:
         track_id, bbox, det_score, lms, pose = face
         win = self.windows.get(track_id)
         if win is None:
@@ -207,7 +271,7 @@ class BestShotSelector:
         self.observed += 1
 
         lms = np.asarray(lms, dtype=np.float32).reshape(5, 2)
-        q = base_quality(det_score, pose[0], pose[1], lms, self.cfg)
+        q = base_quality(det_score, pose[0], pose[1], lms, self.cfg, bbox)
         if q <= 0.0:
             return win, q
 
@@ -225,10 +289,10 @@ class BestShotSelector:
             q += W_SHARP * sharpness(aligned)
             if q > closest.quality:
                 win.shots.remove(closest)
-                win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now))
+                win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now, frame_idx=frame_idx))
                 win.shots.sort(key=lambda s: s.quality, reverse=True)
             elif not full and q >= win.best_quality + self.cfg.gap_override_margin:
-                win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now))
+                win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now, frame_idx=frame_idx))
                 win.shots.sort(key=lambda s: s.quality, reverse=True)
                 del win.shots[self.cfg.top_k:]
             return win, q
@@ -239,7 +303,7 @@ class BestShotSelector:
         aligned = align_fn(frame, lms)
         q += W_SHARP * sharpness(aligned)
         if not full or q > win.shots[-1].quality:
-            win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now))
+            win.shots.append(Shot(q, aligned, frame, bbox, float(det_score), pose, ts=now, frame_idx=frame_idx))
             win.shots.sort(key=lambda s: s.quality, reverse=True)
             del win.shots[self.cfg.top_k:]
         return win, q
@@ -326,16 +390,28 @@ class BestShotSelector:
     # -- reporting ----------------------------------------------------------
 
     def should_emit(self, win: TrackWindow, now: float) -> bool:
-        if not win.evaluated or win.best_quality < self.cfg.min_event_quality:
-            return False
         name = win.name or "Unknown"
-        if win.emitted_name != name:
-            return True
-        return now - win.last_emit_ts >= self.cfg.presence_interval_sec
+        floor = self.cfg.min_unknown_quality if name == "Unknown" else self.cfg.min_event_quality
+        if not win.evaluated or win.best_quality < floor:
+            return False
+        horizon = now - self.cfg.presence_interval_sec
+        if win.emitted_name == name:
+            return win.last_emit_ts <= horizon
+        # Same person just reported by another track of this camera (tracker split the walk):
+        # the same enrolled name, or an Unknown with a near-identical face.
+        for r_name, r_feat, r_ts in self._recent:
+            if r_ts > horizon and r_name == name and (
+                name != "Unknown" or float(r_feat @ win.rep_feat) >= self.cfg.same_person_cos
+            ):
+                return False
+        return True
 
     def mark_emitted(self, win: TrackWindow, now: float) -> None:
         win.emitted_name = win.name or "Unknown"
         win.last_emit_ts = now
+        horizon = now - self.cfg.presence_interval_sec
+        self._recent = [r for r in self._recent if r[2] > horizon]
+        self._recent.append((win.emitted_name, win.rep_feat, now))
 
     def close(self, win: TrackWindow, reason: str, now: float) -> None:
         """Drop a lost track; roll a long one into a new window that keeps its identity."""
