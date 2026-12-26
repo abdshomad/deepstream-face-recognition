@@ -251,6 +251,8 @@ cython_debug/
 #.idea/
 
 outputs/
+models/
+/models/
 faiss_xx/
 tris/
 debugs/
